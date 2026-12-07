@@ -69,4 +69,57 @@ object TopVideos {
         for (i in 0 until longest) for (list in lists) list.getOrNull(i)?.let { out.putIfAbsent(it.id, it) }
         return out.values.toList()
     }
+
+    private val categoryCache = java.util.concurrent.ConcurrentHashMap<ExploreCategory, List<VideoItem>>()
+
+    /**
+     * Loads real YouTube videos for an Explore category (anonymous or signed-in) using YouTube's
+     * topic pages, charts, trending kiosks, and InnerTube search. Results are cached for the session.
+     */
+    suspend fun loadCategory(category: ExploreCategory, forceRefresh: Boolean = false): FeedPage = withContext(Dispatchers.IO) {
+        if (!forceRefresh) {
+            categoryCache[category]?.takeIf { it.isNotEmpty() }?.let { return@withContext FeedPage(it, next = null) }
+        }
+        val videos: List<VideoItem> = when (category) {
+            ExploreCategory.Trending -> load().videos
+            ExploreCategory.Music -> runCatching {
+                fetch(Chart("music", "PL4fGSI1pDJn69On1f-8NAvX_CYlx7QyZc")).filter(::keep)
+            }.getOrElse { searchFallback("official music video", SearchSort.Popularity) }
+            ExploreCategory.Gaming -> runCatching {
+                fetch(Trending("gaming", "trending_gaming")).filter(::keep)
+            }.getOrElse { searchFallback("gaming highlights gameplay", SearchSort.Popularity) }
+            ExploreCategory.Sports -> runCatching {
+                fetch(TopicPage("sports", "UCEgdi0XIXXZ-qJOFPf4JSKw")).filter(::keep)
+            }.getOrElse { searchFallback("sports highlights", SearchSort.Popularity) }
+            ExploreCategory.Technology -> searchFallback("technology review documentary", SearchSort.Relevance)
+            ExploreCategory.Education -> searchFallback("science history documentary explained", SearchSort.Relevance)
+            ExploreCategory.Entertainment -> runCatching {
+                val music = fetch(Chart("music", "PL4fGSI1pDJn69On1f-8NAvX_CYlx7QyZc")).filter(::keep).take(12)
+                val podcasts = fetch(Trending("podcasts", "trending_podcasts_episodes")).filter(::keep).take(12)
+                deal(listOf(music, podcasts))
+            }.getOrElse { searchFallback("entertainment trailers cinema", SearchSort.Popularity) }
+        }.distinctBy { it.id }
+
+        if (videos.isNotEmpty()) categoryCache[category] = videos
+        FeedPage(videos, next = null)
+    }
+
+    private suspend fun searchFallback(query: String, sort: SearchSort): List<VideoItem> {
+        val page = InnerTube.search(
+            query = query,
+            filters = SearchFilters(type = SearchType.Videos, date = SearchDate.Month, sort = sort),
+        )
+        return page.hits.filterIsInstance<SearchHit.Video>().map { it.video }.filter(::keep)
+    }
 }
+
+enum class ExploreCategory(@androidx.annotation.StringRes val labelRes: Int) {
+    Trending(R.string.cinematic_cat_trending),
+    Music(R.string.cinematic_cat_music),
+    Gaming(R.string.cinematic_cat_gaming),
+    Technology(R.string.cinematic_cat_technology),
+    Education(R.string.cinematic_cat_education),
+    Sports(R.string.cinematic_cat_sports),
+    Entertainment(R.string.cinematic_cat_entertainment),
+}
+

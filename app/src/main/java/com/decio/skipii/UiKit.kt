@@ -345,12 +345,11 @@ fun ChannelAvatar(url: String?, name: String, size: Int = 40) {
 }
 
 /** Where [VideoCard]'s card sits inside its slot, and its corners ([SwipeVideo] lines its trays up with them). */
-val VideoCardInset = PaddingValues(horizontal = 6.dp, vertical = 7.dp)
-val VideoCardCorner = 28.dp
+val VideoCardInset = PaddingValues(horizontal = 8.dp, vertical = 7.dp)
+val VideoCardCorner = 20.dp
 
 /**
- * Full-width feed card: rounded thumbnail inside a 28 dp card, then avatar + title + meta.
- * The thumbnail sits 11 dp from the screen's edge (6 + 5), half the old 22 (Derek, 2026-10-31: wider thumbnails).
+ * Full-width cinematic feed card: rounded 16:9 thumbnail with subtle vignette inside an elevated surface card.
  */
 @Composable
 fun VideoCard(video: VideoItem, onClick: () -> Unit, modifier: Modifier = Modifier) {
@@ -376,10 +375,16 @@ fun VideoCard(video: VideoItem, onClick: () -> Unit, modifier: Modifier = Modifi
             }
             .graphicsLayer { shadowElevation = 18.dp.toPx() * lift; this.shape = shape; clip = true; ambientShadowColor = Color.Black; spotShadowColor = Color.Black }
             .background(if (lift > 0f) androidx.compose.ui.graphics.lerp(c.surfaceContainerLow, c.surfaceContainerHighest, lift) else c.surfaceContainerLow)
-            .padding(5.dp),
+            .padding(6.dp),
     ) {
         Box {
-            Thumbnail(video.thumbnail, Modifier.fillMaxWidth().aspectRatio(16f / 9f), radius = 23)
+            Thumbnail(video.thumbnail, Modifier.fillMaxWidth().aspectRatio(16f / 9f), radius = 15)
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .clip(RoundedCornerShape(15.dp))
+                    .background(CinematicColors.CardBottomScrim),
+            )
             QueuedBadge(video.id, Modifier.align(Alignment.TopStart).padding(10.dp))
             VideoCornerBadge(video, Modifier.align(Alignment.BottomEnd).padding(10.dp))
             ResumeBar(video.id, Modifier.align(Alignment.BottomStart))

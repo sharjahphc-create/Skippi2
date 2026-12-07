@@ -176,13 +176,15 @@ class SessionSaver : Player.Listener {
  * Service-side saver: every 5 s while playing, and on pause, seek, item change and stop.
  * Runs on the player's (main) looper.
  */
-class ResumeSaver(private val player: Player) : Player.Listener {
+class ResumeSaver(private val context: Context, private val player: Player) : Player.Listener {
     private val handler = Handler(Looper.getMainLooper())
     private var lastId: String? = null
+    /** Tracks the video already removed from TV Watch Next once it crossed >95% during playback. */
+    private var watchNextFinishedId: String? = null
     private val tick = object : Runnable {
         override fun run() {
             if (player.isCurrentMediaItemLive) liveSeconds += 5
-            saveNow()
+            saveNow(publishWatchNext = false)
             if (player.isPlaying) handler.postDelayed(this, 5_000)
         }
     }
@@ -190,18 +192,42 @@ class ResumeSaver(private val player: Player) : Player.Listener {
     /** Seconds of a live stream played, counted by the 5 s tick: a minute marks it watched (it has no end). */
     private var liveSeconds = 0
 
-    fun saveNow() {
-        val id = player.currentMediaItem?.mediaId ?: return
-        if (lastId != id) liveSeconds = 0
+    fun saveNow(publishWatchNext: Boolean = false) {
+        val media = player.currentMediaItem ?: return
+        val id = media.mediaId
+        if (lastId != id) {
+            liveSeconds = 0
+            watchNextFinishedId = null
+        }
         lastId = id
+        val isLive = player.isCurrentMediaItemLive || StreamCache.isLive(id)
         // A live stream's spot is in a window that moves with the stream: nothing to come back to (Live.kt).
-        if (player.isCurrentMediaItemLive || StreamCache.isLive(id)) {
+        if (isLive) {
             if (liveSeconds >= 60) WatchedStore.mark(id)
+            if (publishWatchNext) TvWatchNext.removeVideo(context, id)
             return
         }
-        ResumeStore.save(id, player.currentPosition, player.duration)
+        val position = player.currentPosition
         val duration = player.duration
-        if (duration > 0 && duration != C.TIME_UNSET && player.currentPosition >= duration * WatchedStore.Share) WatchedStore.mark(id)
+        ResumeStore.save(id, position, duration)
+        if (duration > 0 && duration != C.TIME_UNSET && position >= duration * WatchedStore.Share) WatchedStore.mark(id)
+        if (publishWatchNext) {
+            val meta = media.mediaMetadata
+            TvWatchNext.onPlaybackPausedOrStopped(
+                context = context,
+                videoId = id,
+                title = meta.title?.toString().orEmpty(),
+                channel = meta.artist?.toString().orEmpty(),
+                thumbnail = meta.artworkUri?.toString(),
+                positionMs = position,
+                durationMs = duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: (meta.durationMs ?: 0L),
+                isLive = false,
+            )
+        } else if (duration > 0 && duration != C.TIME_UNSET && isWatchNextFinished(position, duration) && watchNextFinishedId != id) {
+            // Proactively drop from Google TV Continue Watching as soon as playback crosses 95%.
+            watchNextFinishedId = id
+            TvWatchNext.removeVideo(context, id)
+        }
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -213,24 +239,45 @@ class ResumeSaver(private val player: Player) : Player.Listener {
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         handler.removeCallbacks(tick)
-        if (isPlaying) handler.postDelayed(tick, 5_000) else saveNow()
+        if (isPlaying) handler.postDelayed(tick, 5_000) else saveNow(publishWatchNext = true)
     }
 
     override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
         // Leaving a video (auto-advance, skip): record where the old one ended.
-        val oldId = oldPosition.mediaItem?.mediaId
+        val oldItem = oldPosition.mediaItem
+        val oldId = oldItem?.mediaId
         if (oldId != null && oldId != newPosition.mediaItem?.mediaId) {
             val duration = player.duration.takeIf { lastId == oldId && !StreamCache.isLive(oldId) } ?: 0L
-            if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) { ResumeStore.save(oldId, Long.MAX_VALUE, Long.MAX_VALUE); WatchedStore.mark(oldId) }
-            else if (duration > 0) {
+            if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
+                ResumeStore.save(oldId, Long.MAX_VALUE, Long.MAX_VALUE)
+                WatchedStore.mark(oldId)
+                TvWatchNext.removeVideo(context, oldId)
+            } else if (duration > 0) {
                 ResumeStore.save(oldId, oldPosition.positionMs, duration)
                 if (oldPosition.positionMs >= duration * WatchedStore.Share) WatchedStore.mark(oldId)
+                val meta = oldItem.mediaMetadata
+                TvWatchNext.onPlaybackPausedOrStopped(
+                    context = context,
+                    videoId = oldId,
+                    title = meta.title?.toString().orEmpty(),
+                    channel = meta.artist?.toString().orEmpty(),
+                    thumbnail = meta.artworkUri?.toString(),
+                    positionMs = oldPosition.positionMs,
+                    durationMs = duration,
+                    isLive = false,
+                )
             }
-        } else saveNow()
+        } else saveNow(publishWatchNext = !player.isPlaying)
     }
 
     override fun onPlaybackStateChanged(state: Int) {
-        if (state == Player.STATE_ENDED) player.currentMediaItem?.mediaId?.let { ResumeStore.save(it, Long.MAX_VALUE, Long.MAX_VALUE); WatchedStore.mark(it) }
+        if (state == Player.STATE_ENDED) {
+            player.currentMediaItem?.mediaId?.let {
+                ResumeStore.save(it, Long.MAX_VALUE, Long.MAX_VALUE)
+                WatchedStore.mark(it)
+                TvWatchNext.removeVideo(context, it)
+            }
+        }
     }
 }
 

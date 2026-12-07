@@ -3,4 +3,7 @@
 <resources>
     <string name="tv_hint_seek">Seek</string>
     <string name="tv_hint_play_pause">Play / pause</string>
+    <string name="tv_hint_chapters">Chapters</string>
+    <string name="tv_scrub_step_sec">%1$ds</string>
+    <string name="tv_chapter_jump_label">%1$d / %2$d · %3$s</string>
 </resources>

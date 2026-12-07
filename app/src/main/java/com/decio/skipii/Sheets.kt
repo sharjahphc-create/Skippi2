@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.ClearAll
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Check
@@ -168,6 +169,13 @@ fun VideoOptionsSheet(
             onDismiss(); player.downloadTarget = video
         }
         remove?.let { (label, action) -> OptionRow(Icons.Rounded.Delete, label) { onDismiss(); action() } }
+        if (!LocalWindowLayout.current.tv && !video.upcoming) {
+            OptionRow(Icons.Rounded.Cast, stringResource(R.string.cast_play_on_tv)) {
+                val startPos = if (player.current?.id == video.id) player.positionMs else ResumeStore.startPosition(video.id)
+                onDismiss()
+                player.castTarget = video to startPos
+            }
+        }
         OptionRow(Icons.Rounded.Share, stringResource(R.string.ui_share)) {
             shareLink(context, "https://youtu.be/${video.id}", video.title)
             onDismiss()

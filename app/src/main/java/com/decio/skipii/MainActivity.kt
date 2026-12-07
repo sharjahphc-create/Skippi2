@@ -220,6 +220,13 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         AppUpdate.checkIfDue()
+        // Advertise and listen for Phone-to-TV casting only while Skipii is open on TV (zero background ports).
+        if (isTv()) TvCastHost.start(this)
+    }
+
+    override fun onStop() {
+        if (isTv()) TvCastHost.stop()
+        super.onStop()
     }
 
     override fun onResume() {
@@ -279,6 +286,8 @@ fun SkipiiApp() {
     var openHistory by rememberSaveable { mutableStateOf(false) }
     // Library › Downloads (0.6.0): a page over the tabs, like History.
     var openDownloads by rememberSaveable { mutableStateOf(false) }
+    // Mobile Cinematic Explore discovery overlay (null = closed).
+    var openExplore by rememberSaveable { mutableStateOf<ExploreCategory?>(null) }
     // Settings opened on a category (Downloads' gear); null = its front page.
     var settingsStart by remember { mutableStateOf<SettingsPage?>(null) }
     // The hold card's Settings / Manage (PeopleUi), drawn over this window.
@@ -502,7 +511,13 @@ fun SkipiiApp() {
             return@LaunchedEffect
         }
         when (val target = linkTarget(url, player.current?.id)) {
-            is LinkTarget.Seek -> { player.seekTo(target.ms); player.current?.let { player.open(it) } }
+            is LinkTarget.Seek -> {
+                if (tab == Tab.Shorts) tab = shortsFrom
+                player.seekTo(target.ms)
+                player.current?.let { player.open(it) }
+                // Resuming from a Google TV Watch Next card (or external timestamp link) should start playback if paused/idle.
+                if (!player.isPlaying) player.togglePlay()
+            }
             is LinkTarget.Video -> {
                 if (tab == Tab.Shorts) tab = shortsFrom
                 player.open(
@@ -548,7 +563,8 @@ fun SkipiiApp() {
         else if (tvPlayerWasOpen) { tvPlayerWasOpen = false; TvFocusMemory.opener?.focusWhenReady() }
     }
     BackHandler(enabled = player.expanded) { player.expanded = false }
-    BackHandler(enabled = !player.expanded && tab != Tab.Home && openPlaylist == null && !openHistory && !openDownloads) { if (tab == Tab.Shorts) leaveShorts() else tab = Tab.Home }
+    BackHandler(enabled = !tv && !player.expanded && tab != Tab.Home && openPlaylist == null && !openHistory && !openDownloads && openExplore == null) { if (tab == Tab.Shorts) leaveShorts() else tab = Tab.Home }
+    BackHandler(enabled = !player.expanded && openExplore != null && openChannel == null && openPlaylist == null) { openExplore = null }
     BackHandler(enabled = !player.expanded && openHistory) { openHistory = false }
     BackHandler(enabled = !player.expanded && openDownloads && openPlaylist == null) { openDownloads = false }
     BackHandler(enabled = !player.expanded && openPlaylist != null) { openPlaylist = null }
@@ -626,10 +642,11 @@ fun SkipiiApp() {
             selected == tab && openPlaylist != null -> openPlaylist = null
             selected == tab && openHistory -> openHistory = false
             selected == tab && openDownloads -> openDownloads = false
+            selected == tab && openExplore != null -> openExplore = null
             selected == tab -> scrollToTop[selected] = (scrollToTop[selected] ?: 0) + 1
             else -> {
                 if (selected == Tab.Shorts) shortsFrom = tab
-                openPlaylist = null; openHistory = false; openDownloads = false; openChannel = null; tab = selected
+                openPlaylist = null; openHistory = false; openDownloads = false; openChannel = null; openExplore = null; tab = selected
             }
         }
     }
@@ -728,6 +745,37 @@ fun SkipiiApp() {
         ) {
         // Links in the player's comments (and description): read inside, so it sees the channel / search openers above.
         CompositionLocalProvider(LocalLinkOpener provides rememberLinkOpener(player)) {
+        if (tv) {
+            TvCinematicShell(
+                player = player,
+                lib = lib,
+                search = search,
+                shorts = shorts,
+                scope = scope,
+                onSignInRequest = signIn,
+                signingIn = signingIn,
+                onSignInDone = { signingIn = false; lib.reset(); player.refreshAccountState() },
+                onSignInCancel = { signingIn = false },
+                openChannel = openChannel,
+                channelState = channelState,
+                onOpenChannel = ::showChannel,
+                onCloseChannel = { openChannel = null },
+                openPlaylist = openPlaylist,
+                playlistFeed = playlistFeed,
+                playlistOverChannel = playlistOverChannel,
+                onOpenPlaylist = { pl, overChannel ->
+                    openHistory = false
+                    playlistOverChannel = overChannel
+                    openPlaylist = pl
+                },
+                onClosePlaylist = { openPlaylist = null },
+                openHistory = openHistory,
+                onOpenHistory = { openHistory = it },
+                openDownloads = openDownloads,
+                onOpenDownloads = { openDownloads = it },
+                onOptions = { v, pl -> optionsPlaylist = pl; optionsFor = v },
+            )
+        } else {
         Box(Modifier.padding(start = pagesStart)) {
         AnimatedContent(
             targetState = tab,
@@ -749,6 +797,8 @@ fun SkipiiApp() {
                         { m -> ShortsHomeCard(shorts, onOpen = { selectTab(Tab.Shorts) }, modifier = m) }
                     } else null,
                     onOpenShorts = ::openShorts,
+                    onExplore = { openExplore = it },
+                    onQueue = player::addToQueue,
                 )
                 Tab.Subscriptions -> SubscriptionsScreen(
                     lib, contentPadding, onOpen = player::open,
@@ -773,6 +823,24 @@ fun SkipiiApp() {
                     scrollToTop = scrollToTop[Tab.Library] ?: 0,
                 )
             }
+        }
+
+        // Mobile Cinematic Explore discovery overlay.
+        AnimatedVisibility(
+            visible = openExplore != null,
+            enter = if (reduced) fadeIn(snap()) else slideInHorizontally(tween(340, easing = Motion.Emphasized)) { it } + fadeIn(tween(120)),
+            exit = if (reduced) fadeOut(snap()) else slideOutHorizontally(tween(300, easing = Motion.Emphasized)) { it } + fadeOut(tween(220)),
+        ) {
+            val cat = remember { mutableStateOf(ExploreCategory.Trending) }
+            openExplore?.let { cat.value = it }
+            MobileExploreScreen(
+                initialCategory = cat.value,
+                contentPadding = contentPadding,
+                onBack = { openExplore = null },
+                onOpen = player::open,
+                onQueue = player::addToQueue,
+                onChannel = ::showChannel,
+            )
         }
 
         // Full watch history page (opened from Library's "History ›" header link).
@@ -1060,9 +1128,10 @@ fun SkipiiApp() {
         // The one-time "hold your picture to switch people" tip (People.holdTipDue), only while a page's header with
         // that picture is what's on screen: not over sign-in, Settings, the player or a page laid over the tabs.
         if (People.holdTipDue && !tv && !signingIn && !settingsOpen && !player.expanded && !shortsShown &&
-            openChannel == null && openPlaylist == null && !openHistory && !openDownloads &&
+            openChannel == null && openPlaylist == null && !openHistory && !openDownloads && openExplore == null &&
             PeopleUi.switchingTo == null && PeopleUi.channelTo == null
         ) HoldTip()
+        } // end else (!tv)
 
         when (player.sheet) {
             PlayerSheet.Quality -> QualitySheet(player, onDismiss = { player.sheet = null })
@@ -1087,8 +1156,22 @@ fun SkipiiApp() {
         // No taller than the comments panel opens (Derek): its top rests just under the video.
         player.playlistTarget?.let { video -> SaveToPlaylistSheet(player, video, maxHeight = maxHeight - panelRestTop(player)) }
         player.downloadTarget?.let { video -> DownloadSheet(video, player, onDismiss = { player.downloadTarget = null }) }
+        if (!tv) {
+            player.castTarget?.let { (video, startPos) ->
+                CastSheet(
+                    targetVideo = video,
+                    startPositionMs = startPos,
+                    onVideoSent = {
+                        // Pause local playback once handed off to the TV so audio doesn't play in both rooms.
+                        if (player.current?.id == video.id && player.isPlaying) player.controller?.pause()
+                    },
+                    onMessage = { player.actionMessage = it },
+                    onDismiss = { player.castTarget = null },
+                )
+            }
+        }
         // Confirmations ("Added to queue") when the full player isn't showing its own.
-        if (!showPlayer) {
+        if (!tv && !showPlayer) {
             QueueMessage(player, Modifier.align(Alignment.BottomCenter).padding(bottom = stackBottom + NavHeight + (if (hasMini) MiniHeight + MiniGap else 0.dp) + 12.dp))
         }
         // Picture-in-picture: the window is just the video, over everything (kept composed

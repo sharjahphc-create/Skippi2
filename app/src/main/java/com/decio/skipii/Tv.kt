@@ -126,7 +126,10 @@ fun TvPlayer(state: PlayerState, onClose: () -> Unit, onOpen: (VideoItem) -> Uni
     var panel by remember { mutableStateOf<TvPanel?>(null) }
     var inMore by remember { mutableStateOf(false) }
     var scrubMs by remember { mutableStateOf<Long?>(null) }
-    var scrubPresses by remember { mutableIntStateOf(0) }
+    var scrubDirection by remember { mutableIntStateOf(1) }
+    var scrubStepMs by remember { mutableLongStateOf(TvScrubSteps.STEP_1_MS) }
+    val scrubAccelerator = remember { TvScrubAccelerator() }
+    var chapterJumpBanner by remember { mutableStateOf<TvChapterJump?>(null) }
 
     val rootFocus = remember { FocusRequester() }
     val trackFocus = remember { FocusRequester() }
@@ -143,36 +146,61 @@ fun TvPlayer(state: PlayerState, onClose: () -> Unit, onOpen: (VideoItem) -> Uni
     fun hide() { shown = false; panel = null; inMore = false; focusNext = rootFocus }
 
     // Each video starts with the controls up for a moment, play focused.
-    LaunchedEffect(state.current?.id) { panel = null; scrubMs = null; reveal(playFocus) }
+    LaunchedEffect(state.current?.id) {
+        panel = null
+        scrubMs = null
+        scrubAccelerator.reset()
+        scrubStepMs = TvScrubSteps.STEP_1_MS
+        chapterJumpBanner = null
+        reveal(playFocus)
+    }
     LaunchedEffect(shown, state.isPlaying, touchedAt, panel, scrubMs, inMore) {
         if (shown && state.isPlaying && panel == null && scrubMs == null && !inMore) {
             delay(TvControlsHideMs)
             hide()
         }
     }
+    LaunchedEffect(chapterJumpBanner) {
+        if (chapterJumpBanner == null) return@LaunchedEffect
+        delay(2_400L)
+        chapterJumpBanner = null
+    }
     fun commitScrub() {
         scrubMs?.let(state::seekTo)
         scrubMs = null
-        scrubPresses = 0
+        scrubAccelerator.reset()
+        scrubStepMs = TvScrubSteps.STEP_1_MS
     }
     LaunchedEffect(scrubMs) {
         if (scrubMs == null) return@LaunchedEffect
         delay(ScrubSettleMs)
         commitScrub()
     }
-    fun scrubStep(side: Int, held: Boolean) {
+    fun scrubStep(side: Int, repeatCount: Int) {
         if (state.durationMs <= 0) return
         val base = scrubMs ?: state.positionMs
-        val step = SeekStep.ms * if (held || scrubPresses >= 6) 3 else 1
+        val step = scrubAccelerator.nextStepMs(side, repeatCount)
+        scrubDirection = side
+        scrubStepMs = step
         scrubMs = (base + side * step).coerceIn(0L, state.durationMs)
-        scrubPresses++
+    }
+    fun jumpChapter(direction: Int): Boolean {
+        val chapters = state.details?.chapters.orEmpty()
+        val jump = tvChapterJumpTarget(chapters, scrubMs ?: state.positionMs, direction) ?: return false
+        scrubMs = null
+        scrubAccelerator.reset()
+        scrubStepMs = TvScrubSteps.STEP_1_MS
+        state.seekTo(jump.chapter.startMs)
+        chapterJumpBanner = jump
+        if (shown) touched()
+        return true
     }
     fun closePanel() { val was = panel; panel = null; focusNext = was?.let(panelKeys::get) ?: playFocus }
 
     BackHandler {
         when {
             panel != null -> closePanel()
-            scrubMs != null -> { scrubMs = null; scrubPresses = 0 }
+            scrubMs != null -> { scrubMs = null; scrubAccelerator.reset(); scrubStepMs = TvScrubSteps.STEP_1_MS }
             inMore -> focusNext = playFocus
             shown -> hide()
             else -> onClose()
@@ -183,14 +211,47 @@ fun TvPlayer(state: PlayerState, onClose: () -> Unit, onOpen: (VideoItem) -> Uni
     Box(
         Modifier
             .fillMaxSize()
-            .background(Color.Black)
-            .onPreviewKeyEvent { touched(); false }
+            .background(CinematicColors.Background)
+            .onPreviewKeyEvent { event ->
+                touched()
+                // Reset hold acceleration on Left/Right release so the next tap starts cleanly at 10s.
+                if (event.type == KeyEventType.KeyUp && (event.key == Key.DirectionLeft || event.key == Key.DirectionRight)) {
+                    scrubAccelerator.reset()
+                    scrubStepMs = TvScrubSteps.STEP_1_MS
+                }
+                if (event.type == KeyEventType.KeyDown && panel == null) {
+                    when (event.key) {
+                        Key.ChannelUp, Key.PageUp -> if (jumpChapter(1)) return@onPreviewKeyEvent true
+                        Key.ChannelDown, Key.PageDown -> if (jumpChapter(-1)) return@onPreviewKeyEvent true
+                        else -> Unit
+                    }
+                }
+                if (event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0) {
+                    when (event.key) {
+                        Key.MediaPlayPause, Key.Spacebar -> {
+                            state.togglePlay()
+                            if (!shown) reveal(playFocus)
+                            return@onPreviewKeyEvent true
+                        }
+                        Key.MediaPlay -> {
+                            if (!state.isPlaying) state.togglePlay()
+                            return@onPreviewKeyEvent true
+                        }
+                        Key.MediaPause -> {
+                            if (state.isPlaying) state.togglePlay()
+                            return@onPreviewKeyEvent true
+                        }
+                        else -> Unit
+                    }
+                }
+                false
+            }
             // The remote stays in the player: the page under it is still composed, and focus walked off the last key into it.
             .trapFocus()
             .focusRequester(rootFocus)
             .focusable()
             // Only reached with the controls hidden (or nothing else taking the key): the root holds focus then.
-            .onKeyEvent { event -> if (shown) false else hiddenKey(event, state, onScrub = { side, held -> reveal(trackFocus); scrubStep(side, held) }, onShow = { reveal(playFocus) }) },
+            .onKeyEvent { event -> if (shown) false else hiddenKey(event, state, onScrub = { side, repeat -> reveal(trackFocus); scrubStep(side, repeat) }, onShow = { reveal(playFocus) }) },
     ) {
         Box(Modifier.fillMaxSize().aspectFit(state.videoAspect)) {
             Thumbnail(state.current?.thumbnail, Modifier.fillMaxSize(), radius = 0)
@@ -209,15 +270,36 @@ fun TvPlayer(state: PlayerState, onClose: () -> Unit, onOpen: (VideoItem) -> Uni
             CircularProgressIndicator(color = Color.White, strokeWidth = 4.dp, modifier = Modifier.align(Alignment.Center).size(48.dp))
         }
         SkippedNote(state, Modifier.align(Alignment.TopCenter).padding(top = 24.dp))
+        // Chapter jump feedback banner when switching chapters via CH+ / CH-.
+        chapterJumpBanner?.let { jump ->
+            val title = jump.chapter.title.ifBlank { stringResource(R.string.bar_chapter_untitled, jump.index + 1) }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 28.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.82f))
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.tv_chapter_jump_label, jump.index + 1, jump.total, title),
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
         // A segment set to Ask, controls hidden: OK skips it (as a TV app's Skip ad does).
         if (!shown) state.askSegment?.let { segment -> TvAskPill(segment, Modifier.align(Alignment.BottomEnd).padding(end = 48.dp, bottom = 40.dp)) }
 
         if (shown || overlay > 0.01f) {
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = overlay }) {
                 TvControls(
-                    state, shown, inMore, scrubMs,
+                    state, shown, inMore, scrubMs, scrubStepMs, scrubDirection,
                     trackFocus = trackFocus, playFocus = playFocus, panelKeys = panelKeys,
-                    onScrub = { side, held -> scrubStep(side, held) },
+                    onScrub = { side, repeat -> scrubStep(side, repeat) },
                     onCommitScrub = ::commitScrub,
                     onPanel = { panel = it; touched() },
                     onMoreFocus = { inMore = it },
@@ -254,12 +336,12 @@ private enum class TvPanel { Speed, Quality, Audio, Captions, Chapters, More }
 private fun KeyEvent.isOk() = key == Key.DirectionCenter || key == Key.Enter || key == Key.NumPadEnter
 
 /** A key with the controls hidden; true if it was used. */
-private fun hiddenKey(event: KeyEvent, state: PlayerState, onScrub: (side: Int, held: Boolean) -> Unit, onShow: () -> Unit): Boolean {
+private fun hiddenKey(event: KeyEvent, state: PlayerState, onScrub: (side: Int, repeatCount: Int) -> Unit, onShow: () -> Unit): Boolean {
     val down = event.type == KeyEventType.KeyDown
     when {
         state.error != null -> if (event.isOk()) { if (down) state.retry(); return true }
         event.key == Key.DirectionLeft || event.key == Key.DirectionRight -> {
-            if (down) onScrub(if (event.key == Key.DirectionLeft) -1 else 1, event.nativeKeyEvent.repeatCount > 2)
+            if (down) onScrub(if (event.key == Key.DirectionLeft) -1 else 1, event.nativeKeyEvent.repeatCount)
             return true
         }
         event.isOk() -> {
@@ -283,10 +365,12 @@ private fun BoxScope.TvControls(
     shown: Boolean,
     inMore: Boolean,
     scrubMs: Long?,
+    scrubStepMs: Long,
+    scrubDirection: Int,
     trackFocus: FocusRequester,
     playFocus: FocusRequester,
     panelKeys: Map<TvPanel, FocusRequester>,
-    onScrub: (side: Int, held: Boolean) -> Unit,
+    onScrub: (side: Int, repeatCount: Int) -> Unit,
     onCommitScrub: () -> Unit,
     onPanel: (TvPanel) -> Unit,
     onMoreFocus: (Boolean) -> Unit,
@@ -300,11 +384,11 @@ private fun BoxScope.TvControls(
     Box(
         Modifier.fillMaxSize().background(
             Brush.verticalGradient(
-                0f to Color.Black.copy(alpha = 0.66f),
-                0.26f to Color.Black.copy(alpha = 0f),
-                0.42f to Color.Black.copy(alpha = 0f),
-                0.72f to Color.Black.copy(alpha = 0.6f),
-                1f to Color.Black.copy(alpha = 0.92f),
+                0f to Color(0xBD08090D),
+                0.26f to Color.Transparent,
+                0.42f to Color.Transparent,
+                0.70f to Color(0xB808090D),
+                1f to Color(0xF508090D),
             ),
         ),
     )
@@ -361,7 +445,7 @@ private fun BoxScope.TvControls(
             }
         }
         Spacer(Modifier.height(6.dp))
-        TvTrack(state, shown, scrubMs, trackFocus, onScrub, onCommitScrub)
+        TvTrack(state, shown, scrubMs, scrubStepMs, scrubDirection, trackFocus, onScrub, onCommitScrub)
         Spacer(Modifier.height(14.dp))
         // −10 · play · +10 in the middle; captions and speed to the left, chapters, next and ⋯ to the right.
         Row(
@@ -399,6 +483,7 @@ private fun BoxScope.TvControls(
             Row(Modifier.padding(horizontal = TvSide).height(MoreLabelHeight), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                 if (related.isNotEmpty()) TvHint("▼", stringResource(R.string.player_more_videos))
                 TvHint("◀ ▶", stringResource(R.string.tv_hint_seek))
+                if (details?.chapters.orEmpty().isNotEmpty()) TvHint("CH ±", stringResource(R.string.tv_hint_chapters))
                 TvHint("OK", stringResource(R.string.tv_hint_play_pause))
             }
             if (related.isNotEmpty()) {
@@ -430,7 +515,16 @@ private val MorePeek = 64.dp
  * spot (the stretch it would jump over in primary at 45%, the storyboard frame over it), OK seeks at once.
  */
 @Composable
-private fun TvTrack(state: PlayerState, enabled: Boolean, scrubMs: Long?, focus: FocusRequester, onScrub: (Int, Boolean) -> Unit, onCommit: () -> Unit) {
+private fun TvTrack(
+    state: PlayerState,
+    enabled: Boolean,
+    scrubMs: Long?,
+    scrubStepMs: Long,
+    scrubDirection: Int,
+    focus: FocusRequester,
+    onScrub: (Int, Int) -> Unit,
+    onCommit: () -> Unit,
+) {
     val c = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
     val thick by animateDpAsState(if (focused) 7.dp else 4.dp, label = "tvTrack")
@@ -453,7 +547,7 @@ private fun TvTrack(state: PlayerState, enabled: Boolean, scrubMs: Long?, focus:
                 .onKeyEvent { event ->
                     when {
                         event.key == Key.DirectionLeft || event.key == Key.DirectionRight -> {
-                            if (event.type == KeyEventType.KeyDown) onScrub(if (event.key == Key.DirectionLeft) -1 else 1, event.nativeKeyEvent.repeatCount > 2)
+                            if (event.type == KeyEventType.KeyDown) onScrub(if (event.key == Key.DirectionLeft) -1 else 1, event.nativeKeyEvent.repeatCount)
                             true
                         }
                         event.isOk() -> {
@@ -493,33 +587,20 @@ private fun TvTrack(state: PlayerState, enabled: Boolean, scrubMs: Long?, focus:
             }
             drawCircle(c.primary, radius = knob.toPx(), center = Offset(size.width * (landing ?: played), size.height / 2f))
         }
-        // Where the scrub would land: the storyboard frame and the time, floating over the knob (it takes no room,
-        // so the controls under it never move).
-        if (scrubMs != null) {
-            val frameW = 224.dp
-            Column(
-                Modifier
-                    .layout { measurable, _ ->
-                        val placeable = measurable.measure(Constraints.fixedWidth(frameW.roundToPx()))
-                        layout(0, 0) {
-                            val fraction = (scrubMs.toFloat() / duration).coerceIn(0f, 1f)
-                            val x = (trackWidth * fraction - placeable.width / 2f).coerceIn(0f, (trackWidth - placeable.width).toFloat().coerceAtLeast(0f))
-                            placeable.place(x.roundToInt(), -placeable.height - 2.dp.roundToPx())
-                        }
-                    },
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                if (boards.isNotEmpty()) {
-                    StoryboardThumb(
-                        sheets, boards, scrubMs, state.durationMs,
-                        Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-                            .graphicsLayer { shape = RoundedCornerShape(14.dp); clip = true; shadowElevation = 12.dp.toPx(); ambientShadowColor = Color.Black; spotShadowColor = Color.Black }
-                            .background(Color.White.copy(alpha = 0.12f)),
-                    )
-                    Spacer(Modifier.height(6.dp))
-                }
-                Text(formatDuration(scrubMs), color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
-            }
+        // Floating storyboard thumbnail, chapter name, timestamp, and step badge above the knob (zero layout shift).
+        if (scrubMs != null && trackWidth > 0) {
+            val activeSegment = segments.firstOrNull { scrubMs in it.startMs..it.endMs }
+            TvScrubPreview(
+                scrubMs = scrubMs,
+                durationMs = duration,
+                trackWidthPx = trackWidth,
+                stepMs = scrubStepMs,
+                direction = scrubDirection,
+                chapterTitle = state.chapterAt(scrubMs),
+                sponsorSegment = activeSegment,
+                boards = boards,
+                sheets = sheets,
+            )
         }
     }
 }
@@ -590,15 +671,15 @@ private fun TvPlayKey(state: PlayerState, enabled: Boolean, modifier: Modifier) 
     }
 }
 
-/** "◀ ▶ Seek": a keycap and what it does, under the keys. */
+/** "◀ ▶ Seek": a keycap and what it does, under the keys (kept >= 14sp for TV viewing distance). */
 @Composable
 private fun TvHint(cap: String, label: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.clip(RoundedCornerShape(6.dp)).background(Color.White.copy(alpha = 0.16f)).padding(horizontal = 6.dp, vertical = 2.dp)) {
-            Text(cap, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+        Box(Modifier.clip(RoundedCornerShape(6.dp)).background(Color.White.copy(alpha = 0.16f)).padding(horizontal = 7.dp, vertical = 2.dp)) {
+            Text(cap, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold)
         }
         Spacer(Modifier.width(7.dp))
-        Text(label, color = Color.White.copy(alpha = 0.66f), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text(label, color = Color.White.copy(alpha = 0.72f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -745,9 +826,9 @@ private fun TvSidePanel(state: PlayerState, panel: TvPanel, onDone: () -> Unit, 
             .padding(20.dp)
             .width(380.dp)
             .fillMaxHeight()
-            .graphicsLayer { shape = RoundedCornerShape(30.dp); clip = true; shadowElevation = 24.dp.toPx(); ambientShadowColor = Color.Black; spotShadowColor = Color.Black }
+            .graphicsLayer { shape = RoundedCornerShape(22.dp); clip = true; shadowElevation = 24.dp.toPx(); ambientShadowColor = Color.Black; spotShadowColor = Color.Black }
             .trapFocus()
-            .background(c.surfaceContainer)
+            .background(CinematicColors.SurfacePrimary)
             .padding(top = 26.dp, start = 14.dp, end = 14.dp),
     ) {
         Text(title, fontFamily = RoundedHeavy, fontWeight = FontWeight.ExtraBold, fontSize = 24.sp, modifier = Modifier.padding(start = 14.dp, bottom = 14.dp))
@@ -810,7 +891,7 @@ private fun TvRow(row: TvRowSpec, modifier: Modifier, onClick: () -> Unit) {
 
 /** Focus can move around inside this, never out of it (D-pad off its edge does nothing). */
 @OptIn(ExperimentalComposeUiApi::class)
-private fun Modifier.trapFocus(): Modifier = focusProperties { exit = { FocusRequester.Cancel } }.focusGroup()
+internal fun Modifier.trapFocus(): Modifier = focusProperties { exit = { FocusRequester.Cancel } }.focusGroup()
 
 /** Focus leaving this group [ways] goes to [target] (anything else leaves as usual). */
 @OptIn(ExperimentalComposeUiApi::class)

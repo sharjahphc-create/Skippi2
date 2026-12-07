@@ -1540,10 +1540,22 @@ internal class StoryboardSheets(private val scope: CoroutineScope, private val c
     val loaded = mutableStateMapOf<String, ImageBitmap>()
     private val asked = LinkedHashSet<String>()
 
+    /** Reads [url] if decoded and refreshes its LRU recency so scrubbing back and forth keeps hot sheets alive. */
+    fun get(url: String): ImageBitmap? {
+        val img = loaded[url] ?: return null
+        if (asked.remove(url)) asked += url
+        return img
+    }
+
     fun request(url: String) {
-        if (url in asked) return
+        if (url in asked) {
+            // Refresh recency on repeat requests so hot sheets stay in the LRU window.
+            asked.remove(url)
+            asked += url
+            return
+        }
         asked += url
-        // Oldest first out: an evicted sheet can be asked for again.
+        // Least-recently-used out first: an evicted sheet reloads lazily from Coil's disk cache.
         while (asked.size > SheetsKept) asked.first().let { asked.remove(it); loaded.remove(it) }
         scope.launch {
             try {
@@ -1567,7 +1579,7 @@ internal fun rememberStoryboardSheets(player: PlayerState): StoryboardSheets {
 }
 
 /** Draws [frame] (a spot in [image], a storyboard sheet) filling the whole draw area. */
-private fun DrawScope.drawStoryboardFrame(image: ImageBitmap, frame: StoryboardFrame) {
+internal fun DrawScope.drawStoryboardFrame(image: ImageBitmap, frame: StoryboardFrame) {
     val x = frame.x.coerceIn(0, (image.width - 1).coerceAtLeast(0))
     val y = frame.y.coerceIn(0, (image.height - 1).coerceAtLeast(0))
     drawImage(

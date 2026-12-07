@@ -6,6 +6,11 @@
     <!-- A person's lock (People.kt): the phone's fingerprint / face or screen lock through BiometricPrompt. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Phone-to-TV LAN discovery and advertising via NsdManager / mDNS (TvCastHost, TvCastClient). -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Google TV / Android TV "Continue Watching" Watch Next row (TvWatchNext.kt). -->
+    <uses-permission android:name="com.android.providers.tv.permission.WRITE_EPG_DATA" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- The speed ruler's haptic ticks (SpeedHaptics). -->
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -44,6 +49,9 @@
             <category android:name="android.intent.category.BROWSABLE" />
             <data android:scheme="https" />
         </intent>
+        <package android:name="com.google.android.projection.gearhead" />
+        <provider android:authorities="androidx.car.app.connection" />
+        <provider android:authorities="android.media.tv" />
     </queries>
 
     <application

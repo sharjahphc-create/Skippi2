@@ -774,6 +774,8 @@ class PlayerState(private val scope: CoroutineScope) {
     /** The video the "Save to playlist" sheet is open for; null = closed. */
     /** The video the Download sheet is open for (the action row's Download, a card's long-press); null = closed. */
     var downloadTarget by mutableStateOf<VideoItem?>(null)
+    /** Video + start position queued for the phone's "Play on TV" sheet (TvCastUi.kt). */
+    var castTarget by mutableStateOf<Pair<VideoItem, Long>?>(null)
 
     var playlistTarget by mutableStateOf<VideoItem?>(null)
         private set

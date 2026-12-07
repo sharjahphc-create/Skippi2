@@ -1,0 +1,475 @@
+package com.decio.skipii
+
+import android.content.Context
+import android.media.AudioManager
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import org.json.JSONObject
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import java.util.UUID
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+/**
+ * TV-side Phone-to-TV receiver ("Play on TV").
+ * Advertises `_skipii._tcp.` on the local network via [NsdManager] and runs a small LAN-only
+ * authenticated HTTP listener ONLY while the TV activity is foregrounded ([start] in onStart,
+ * [stop] in onStop) so no ports remain open when Skipii is backgrounded.
+ */
+object TvCastHost {
+    private const val TAG = "SkipiiCastHost"
+    private const val SOCKET_TIMEOUT_MS = 4_000
+    private const val PREF_TV_ID = "tv_id"
+    private const val PREF_CLIENTS = "paired_clients"
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val lifecycleLock = Any()
+    private val pairing = CastPairingManager()
+
+    private var appContext: Context? = null
+    private var store: SecureStore? = null
+    private var serverSocket: ServerSocket? = null
+    private var acceptThread: Thread? = null
+    private var workerPool: ExecutorService? = null
+    private var nsdManager: NsdManager? = null
+    private var registrationListener: NsdManager.RegistrationListener? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    /** Snapshot updated from the TV UI so `/status` never blocks on or mutates Compose state off-thread. */
+    @Volatile
+    var currentStatus: CastTvStatus = CastTvStatus()
+
+    /** Stable random TV identifier advertised in NSD TXT records so phones recognize a paired TV across IP/port changes. */
+    var tvId: String = ""
+        private set
+
+    var tvName: String by mutableStateOf("Skipii TV")
+        private set
+
+    var isListening: Boolean by mutableStateOf(false)
+        private set
+
+    /** True while the TV pairing modal should be shown (either opened by the user or triggered by a phone). */
+    var pairingDialogOpen: Boolean by mutableStateOf(false)
+        private set
+
+    var activeChallenge: PairingChallenge? by mutableStateOf(null)
+        private set
+
+    var pairedClients: List<PairedClient> by mutableStateOf(emptyList())
+        private set
+
+    /** Monotonically numbered command delivered to the TV UI shell on the main thread. */
+    data class IncomingCommand(val seq: Long, val command: CastCommand, val senderName: String)
+
+    var pendingCommand: IncomingCommand? by mutableStateOf(null)
+        private set
+
+    /** Short TV-side confirmation message when a phone pairs or sends an action. */
+    var notice: String? by mutableStateOf(null)
+
+    private var commandSeq = 0L
+
+    fun init(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        val secure = SecureStore(app, "tv_cast_host")
+        store = secure
+        tvId = secure.get(PREF_TV_ID)?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString().also {
+            secure.put(PREF_TV_ID, it)
+        }
+        tvName = resolveFriendlyTvName(app)
+        pairing.loadPersisted(secure.get(PREF_CLIENTS))
+        pairedClients = pairing.pairedClients()
+    }
+
+    /** Starts the LAN listener and NSD advertisement. Safe to call repeatedly from onStart(). */
+    fun start(context: Context) {
+        val app = context.applicationContext
+        if (appContext == null) init(app)
+        synchronized(lifecycleLock) {
+            if (serverSocket != null && serverSocket?.isClosed == false) return
+            tvName = resolveFriendlyTvName(app)
+            val socket = try {
+                // Ephemeral OS-assigned port; every accepted peer is verified against CastLanGuard before reading.
+                ServerSocket(0).apply { reuseAddress = true }
+            } catch (e: Exception) {
+                AppLog.w(TAG, "couldn't open TV cast socket: ${e.javaClass.simpleName}")
+                return
+            }
+            val port = socket.localPort
+            serverSocket = socket
+            val pool = Executors.newFixedThreadPool(4) { r -> Thread(r, "SkipiiCastWorker").apply { isDaemon = true } }
+            workerPool = pool
+
+            val thread = Thread({ acceptLoop(socket, pool) }, "SkipiiCastAccept").apply { isDaemon = true }
+            acceptThread = thread
+            thread.start()
+
+            acquireMulticastLock(app)
+            registerNsd(app, port)
+            AppLog.i(TAG, "TV cast listener started on port $port as \"$tvName\"")
+            mainHandler.post { isListening = true }
+        }
+    }
+
+    /** Stops NSD advertisement and closes the listening socket so zero ports stay open in the background. */
+    fun stop() {
+        synchronized(lifecycleLock) {
+            unregisterNsd()
+            releaseMulticastLock()
+            runCatching { serverSocket?.close() }
+            serverSocket = null
+            acceptThread?.interrupt()
+            acceptThread = null
+            workerPool?.shutdownNow()
+            workerPool = null
+            pairing.cancelChallenge()
+            AppLog.i(TAG, "TV cast listener stopped")
+            mainHandler.post {
+                isListening = false
+                activeChallenge = null
+                pairingDialogOpen = false
+            }
+        }
+    }
+
+    /** Opens the TV pairing dialog on demand (e.g., from the TV sidebar) with a fresh or active 4-digit code. */
+    fun openPairingDialog(forceNew: Boolean = false) {
+        val challenge = pairing.startChallenge(requesterName = null, forceNew = forceNew)
+        mainHandler.post {
+            activeChallenge = challenge
+            pairingDialogOpen = true
+        }
+    }
+
+    fun closePairingDialog() {
+        pairing.cancelChallenge()
+        mainHandler.post {
+            activeChallenge = null
+            pairingDialogOpen = false
+        }
+    }
+
+    fun refreshPairingCode() {
+        val challenge = pairing.startChallenge(requesterName = activeChallenge?.requesterName, forceNew = true)
+        mainHandler.post { activeChallenge = challenge }
+    }
+
+    fun unpairAll() {
+        pairing.unpairAll()
+        persistClients()
+        mainHandler.post {
+            pairedClients = emptyList()
+            activeChallenge = null
+            notice = str(R.string.tv_cast_unpaired_toast)
+        }
+    }
+
+    fun consumeCommand(seq: Long) {
+        if (pendingCommand?.seq == seq) pendingCommand = null
+    }
+
+    private fun persistClients() {
+        store?.put(PREF_CLIENTS, pairing.exportPersisted())
+    }
+
+    private fun acceptLoop(socket: ServerSocket, pool: ExecutorService) {
+        while (!socket.isClosed && !Thread.currentThread().isInterrupted) {
+            val client = try {
+                socket.accept()
+            } catch (_: SocketException) {
+                break
+            } catch (e: Exception) {
+                if (!socket.isClosed) AppLog.w(TAG, "accept error: ${e.javaClass.simpleName}")
+                break
+            }
+            if (!CastLanGuard.isLanAddress(client.inetAddress)) {
+                AppLog.w(TAG, "rejected non-LAN cast connection")
+                runCatching { client.close() }
+                continue
+            }
+            try {
+                pool.execute { handleClient(client) }
+            } catch (_: Exception) {
+                runCatching { client.close() }
+            }
+        }
+    }
+
+    private fun handleClient(client: Socket) {
+        try {
+            client.soTimeout = SOCKET_TIMEOUT_MS
+            val req = CastHttpCodec.readRequest(client.getInputStream())
+            if (req == null) {
+                CastHttpCodec.writeJsonResponse(client.getOutputStream(), 400, "Bad Request", JSONObject().put("error", "bad_request"))
+                return
+            }
+            val out = client.getOutputStream()
+            when {
+                req.method == "GET" && req.path == "/ping" -> {
+                    val authed = pairing.verifyBearer(req.bearerToken()) != null
+                    CastHttpCodec.writeJsonResponse(
+                        out,
+                        200,
+                        "OK",
+                        JSONObject()
+                            .put("tvId", tvId)
+                            .put("tvName", tvName)
+                            .put("version", CastProtocol.PROTOCOL_VERSION)
+                            .put("paired", authed),
+                    )
+                }
+
+                req.method == "POST" && req.path == "/pair/start" -> {
+                    val body = parseJsonOrEmpty(req.body)
+                    val requester = CastProtocol.sanitizeName(body.optString("deviceName"), "Phone")
+                    val lockout = pairing.lockoutRemainingMs()
+                    if (lockout > 0L) {
+                        CastHttpCodec.writeJsonResponse(
+                            out,
+                            429,
+                            "Too Many Requests",
+                            JSONObject().put("error", "locked").put("retryAfterMs", lockout),
+                        )
+                        return
+                    }
+                    val forceNew = body.optBoolean("forceNew", false)
+                    val challenge = pairing.startChallenge(requesterName = requester, forceNew = forceNew)
+                    if (challenge == null) {
+                        CastHttpCodec.writeJsonResponse(
+                            out,
+                            429,
+                            "Too Many Requests",
+                            JSONObject().put("error", "locked").put("retryAfterMs", pairing.lockoutRemainingMs()),
+                        )
+                        return
+                    }
+                    mainHandler.post {
+                        activeChallenge = challenge
+                        pairingDialogOpen = true
+                    }
+                    CastHttpCodec.writeJsonResponse(
+                        out,
+                        200,
+                        "OK",
+                        JSONObject()
+                            .put("tvId", tvId)
+                            .put("tvName", tvName)
+                            .put("expiresInMs", (challenge.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(1_000L)),
+                    )
+                }
+
+                req.method == "POST" && req.path == "/pair/confirm" -> {
+                    val body = parseJsonOrEmpty(req.body)
+                    val code = body.optString("code", "")
+                    val clientId = body.optString("clientId", "")
+                    val deviceName = body.optString("deviceName", "Phone")
+                    when (val result = pairing.confirmPairing(code, clientId, deviceName)) {
+                        is PairConfirmResult.Paired -> {
+                            persistClients()
+                            val snapshot = pairing.pairedClients()
+                            mainHandler.post {
+                                pairedClients = snapshot
+                                activeChallenge = null
+                                pairingDialogOpen = false
+                                notice = str(R.string.tv_cast_paired_toast, result.client.name)
+                            }
+                            CastHttpCodec.writeJsonResponse(
+                                out,
+                                200,
+                                "OK",
+                                JSONObject()
+                                    .put("token", result.token)
+                                    .put("tvId", tvId)
+                                    .put("tvName", tvName),
+                            )
+                        }
+                        PairConfirmResult.InvalidCode -> {
+                            CastHttpCodec.writeJsonResponse(
+                                out,
+                                403,
+                                "Forbidden",
+                                JSONObject().put("error", "invalid_code"),
+                            )
+                        }
+                        PairConfirmResult.Expired -> {
+                            mainHandler.post { activeChallenge = null }
+                            CastHttpCodec.writeJsonResponse(
+                                out,
+                                410,
+                                "Gone",
+                                JSONObject().put("error", "expired"),
+                            )
+                        }
+                        is PairConfirmResult.LockedOut -> {
+                            mainHandler.post { activeChallenge = null }
+                            CastHttpCodec.writeJsonResponse(
+                                out,
+                                429,
+                                "Too Many Requests",
+                                JSONObject().put("error", "locked").put("retryAfterMs", result.retryAfterMs),
+                            )
+                        }
+                    }
+                }
+
+                req.method == "GET" && req.path == "/status" -> {
+                    if (pairing.verifyBearer(req.bearerToken()) == null) {
+                        CastHttpCodec.writeJsonResponse(out, 401, "Unauthorized", JSONObject().put("error", "unauthorized"))
+                        return
+                    }
+                    CastHttpCodec.writeJsonResponse(out, 200, "OK", buildLiveStatus().toJson())
+                }
+
+                req.method == "POST" && req.path == "/command" -> {
+                    val sender = pairing.verifyBearer(req.bearerToken())
+                    if (sender == null) {
+                        CastHttpCodec.writeJsonResponse(out, 401, "Unauthorized", JSONObject().put("error", "unauthorized"))
+                        return
+                    }
+                    val body = parseJsonOrNull(req.body)
+                    val command = body?.let { CastCommand.parse(it) }
+                    if (command == null) {
+                        CastHttpCodec.writeJsonResponse(out, 400, "Bad Request", JSONObject().put("error", "invalid_command"))
+                        return
+                    }
+                    when (command) {
+                        is CastCommand.VolumeDelta -> adjustTvVolume(command.delta)
+                        is CastCommand.VolumeSet -> setTvVolume(command.level)
+                        else -> mainHandler.post {
+                            commandSeq++
+                            pendingCommand = IncomingCommand(commandSeq, command, sender.name)
+                        }
+                    }
+                    CastHttpCodec.writeJsonResponse(
+                        out,
+                        200,
+                        "OK",
+                        JSONObject().put("ok", true).put("status", buildLiveStatus().toJson()),
+                    )
+                }
+
+                else -> {
+                    CastHttpCodec.writeJsonResponse(out, 404, "Not Found", JSONObject().put("error", "not_found"))
+                }
+            }
+        } catch (_: Exception) {
+            // Peer closed or timed out mid-request.
+        } finally {
+            runCatching { client.close() }
+        }
+    }
+
+    private fun buildLiveStatus(): CastTvStatus {
+        val base = currentStatus
+        val audio = appContext?.getSystemService(AudioManager::class.java)
+        val vol = audio?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: base.volume
+        val maxVol = audio?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: base.maxVolume
+        return base.copy(
+            tvId = tvId,
+            tvName = tvName,
+            volume = vol,
+            maxVolume = maxVol,
+        )
+    }
+
+    private fun adjustTvVolume(delta: Int) {
+        val audio = appContext?.getSystemService(AudioManager::class.java) ?: return
+        val dir = if (delta > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+        runCatching {
+            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
+        }
+    }
+
+    private fun setTvVolume(level: Int) {
+        val audio = appContext?.getSystemService(AudioManager::class.java) ?: return
+        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        runCatching {
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, level.coerceIn(0, max), AudioManager.FLAG_SHOW_UI)
+        }
+    }
+
+    private fun registerNsd(context: Context, port: Int) {
+        val manager = context.getSystemService(NsdManager::class.java) ?: return
+        nsdManager = manager
+        val info = NsdServiceInfo().apply {
+            serviceName = "Skipii-${tvName.take(28)}"
+            serviceType = CastProtocol.SERVICE_TYPE
+            setPort(port)
+            setAttribute("id", tvId)
+            setAttribute("name", tvName.take(40))
+            setAttribute("ver", CastProtocol.PROTOCOL_VERSION.toString())
+        }
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(nsdServiceInfo: NsdServiceInfo) {
+                AppLog.i(TAG, "NSD registered: ${nsdServiceInfo.serviceName} on port $port")
+            }
+
+            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                AppLog.w(TAG, "NSD registration failed (code $errorCode)")
+            }
+
+            override fun onServiceUnregistered(arg0: NsdServiceInfo) {
+                AppLog.i(TAG, "NSD unregistered")
+            }
+
+            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                AppLog.w(TAG, "NSD unregistration failed (code $errorCode)")
+            }
+        }
+        registrationListener = listener
+        runCatching {
+            manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+        }.onFailure {
+            AppLog.w(TAG, "NSD registerService threw: ${it.javaClass.simpleName}")
+            registrationListener = null
+        }
+    }
+
+    private fun unregisterNsd() {
+        val manager = nsdManager
+        val listener = registrationListener
+        registrationListener = null
+        if (manager != null && listener != null) {
+            runCatching { manager.unregisterService(listener) }
+        }
+    }
+
+    private fun acquireMulticastLock(context: Context) {
+        runCatching {
+            val wifi = context.applicationContext.getSystemService(WifiManager::class.java) ?: return
+            val lock = wifi.createMulticastLock("SkipiiTvCastHost").apply { setReferenceCounted(false) }
+            lock.acquire()
+            multicastLock = lock
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        runCatching { multicastLock?.takeIf { it.isHeld }?.release() }
+        multicastLock = null
+    }
+
+    private fun resolveFriendlyTvName(context: Context): String {
+        val globalName = runCatching {
+            Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+        }.getOrNull()
+        val raw = globalName?.takeIf { it.isNotBlank() } ?: Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android TV"
+        return CastProtocol.sanitizeName(raw, "Android TV")
+    }
+
+    private fun parseJsonOrEmpty(raw: String): JSONObject = parseJsonOrNull(raw) ?: JSONObject()
+
+    private fun parseJsonOrNull(raw: String): JSONObject? =
+        if (raw.isBlank()) null else runCatching { JSONObject(raw) }.getOrNull()
+}

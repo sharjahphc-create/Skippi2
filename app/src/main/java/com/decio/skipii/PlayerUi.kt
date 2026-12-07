@@ -56,6 +56,8 @@ import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.outlined.ThumbDown
 import androidx.compose.material.icons.outlined.ThumbUp
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.LibraryAdd
@@ -823,6 +825,21 @@ private fun PlayerActions(state: PlayerState) {
             shape = RoundedCornerShape(22.dp),
             description = stringResource(R.string.player_share),
         ) { item?.let { shareLink(context, "https://youtu.be/${it.id}", it.title) } }
+        // Phone-to-TV "Play on TV": sends current video + live position and opens the TV remote sheet.
+        if (!LocalWindowLayout.current.tv && item != null && state.upcoming == null) {
+            val connectedTv = TvCastClient.connectedTv
+            ActionPill(
+                icon = if (connectedTv != null) Icons.Rounded.CastConnected else Icons.Rounded.Cast,
+                label = if (connectedTv != null) stringResource(R.string.cast_connected_to, connectedTv.name) else stringResource(R.string.cast_play_on_tv),
+                active = connectedTv != null,
+                flourish = null,
+                shape = RoundedCornerShape(22.dp),
+                description = stringResource(R.string.cast_play_on_tv),
+            ) {
+                val target = state.details?.item ?: item
+                state.castTarget = target to state.positionMs
+            }
+        }
         // Every line of the captions, tap to jump (TranscriptPanel); only when the video has captions.
         if (state.captions.tracks.isNotEmpty()) {
             ActionPill(

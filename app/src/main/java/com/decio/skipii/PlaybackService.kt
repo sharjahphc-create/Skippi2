@@ -153,7 +153,7 @@ class PlaybackService : MediaSessionService() {
         // which may take that error on, then sets its own.
         player.addListener(DecoderStepDown(player, sources))
         player.addListener(StreamRecoverer(player, sources, resolver))
-        resumeSaver = ResumeSaver(player).also(player::addListener)
+        resumeSaver = ResumeSaver(this, player).also(player::addListener)
         player.addListener(SessionSaver())
         watchTime = WatchTimeReporter(player).also(player::addListener)
         live = LiveActivity(this, player, resolver)
@@ -176,7 +176,7 @@ class PlaybackService : MediaSessionService() {
         handOvers++
         val player = session?.player ?: return
         player.pause()
-        resumeSaver?.saveNow()
+        resumeSaver?.saveNow(publishWatchNext = true)
         watchTime?.finish()
         // Released by the saver itself once the next person's items are in (SessionSaver.hold).
         SessionSaver.hold = true
@@ -215,7 +215,7 @@ class PlaybackService : MediaSessionService() {
         if (running === this) running = null
         UpNextHold.unbind()
         liveGuard?.release()
-        resumeSaver?.saveNow()
+        resumeSaver?.saveNow(publishWatchNext = true)
         watchTime?.finish()
         live?.release()
         widgets?.release()

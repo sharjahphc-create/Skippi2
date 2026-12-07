@@ -101,6 +101,8 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     // Foldables: where the fold runs and whether the phone is half open (Adaptive.kt).
     implementation("androidx.window:window:1.3.0")
+    // Google TV / Android TV "Continue Watching" row (TvWatchNext.kt, WatchNextProgram).
+    implementation("androidx.tvprovider:tvprovider:1.0.0")
 
     // Parser tests run on the JVM against real InnerTube responses (src/test/resources).
     testImplementation("junit:junit:4.13.2")

@@ -123,9 +123,20 @@ fun HomeScreen(
     shortsCard: (@Composable (Modifier) -> Unit)? = null,
     /** A subscriptions' Shorts row tile (#96): the row plays in the Shorts pager from it. */
     onOpenShorts: (ShortsList) -> Unit = {},
+    /** Opens the cinematic Mobile Explore discovery page on a specific category. */
+    onExplore: (ExploreCategory) -> Unit = {},
+    /** Queues a video from the hero banner. */
+    onQueue: (VideoItem) -> Unit = {},
 ) {
     val signedIn = Account.signedIn
-    LaunchedEffect(signedIn) { if (signedIn) lib.home.ensureLoaded() }
+    LaunchedEffect(signedIn) {
+        if (signedIn) {
+            lib.home.ensureLoaded()
+            lib.history.ensureLoaded()
+        } else {
+            lib.top.ensureLoaded()
+        }
+    }
     // "Shorts from subscriptions" on Home: the row comes from the Subscriptions feed (read ahead by warmUp);
     // a Home refresh also refreshes it once it's over 10 min old.
     val subsShorts = FeedFilters.subscriptionShorts
@@ -133,10 +144,18 @@ fun HomeScreen(
         if (signedIn && subsShorts) lib.subscriptionsForHome()
     }
     var showFilters by remember { mutableStateOf(false) }
+    val continueWatching = remember(lib.history.videos, ResumeStore.positions.size, signedIn) {
+        if (signedIn) lib.history.videos.filterNot(Dismissed::hides).filter { ResumeStore.progress(it.id) != null }.take(12)
+        else emptyList()
+    }
+
     CollapsingHeaderLayout(
         resetKey = scrollToTop to lib.home.generation,
         header = {
             ScreenHeader(title = "Skipii", brandMark = true) {
+                CircleAction(Icons.Rounded.TravelExplore, stringResource(R.string.cinematic_nav_explore)) {
+                    onExplore(ExploreCategory.Trending)
+                }
                 UpdateAction()
                 if (signedIn) FeedFilterAction { showFilters = true }
                 AccountAction(onAccount)
@@ -145,50 +164,91 @@ fun HomeScreen(
     ) { top ->
         if (signedIn) {
             val home = lib.home
-            FeedList(home, contentPadding.withTop(top), onOpen, videos = FeedFilters.apply(home.videos), filtered = FeedFilters.active,
+            val filteredVideos = FeedFilters.apply(home.videos)
+            val showHero = home.chip?.token == null && filteredVideos.isNotEmpty()
+            val heroVideo = if (showHero) filteredVideos.first() else null
+            val feedVideos = if (heroVideo != null) filteredVideos.drop(1) else filteredVideos
+            FeedList(
+                home, contentPadding.withTop(top), onOpen, videos = feedVideos, filtered = FeedFilters.active,
                 filteredEmpty = { more ->
                     FilteredOut(stringResource(R.string.feed_filtered_out_title), stringResource(R.string.feed_filtered_out_body), stringResource(R.string.feed_edit_filters), { showFilters = true }, more)
                 },
                 header = {
-                // Always present (empty until YouTube sends chips) so their arrival never shifts the list.
-                item(key = "chips") { if (home.chips.isNotEmpty()) HomeChips(home.chips, home.chip, home::selectChip) }
-                // Only on the plain feed ("All"), never under a topic chip.
-                val subShorts = lib.subscriptions.shorts
-                if (subsShorts && home.chip?.token == null && subShorts.isNotEmpty()) item(key = "subShorts") {
-                    SubscriptionShortsRow(subShorts) { i -> onOpenShorts(ShortsList(subShorts, i)) }
-                }
-                // A chip whose page held no videos: say so, never a blank page.
-                val chosen = home.chip
-                val plain = home.chips.firstOrNull { it.token == null }
-                if (chosen != null && home.loadedEmpty) item(key = "chipEmpty") {
-                    EmptyState(
-                        icon = Icons.Rounded.VideoLibrary,
-                        title = stringResource(R.string.ui_chip_empty_title),
-                        body = stringResource(R.string.ui_chip_empty_body, chosen.title),
-                        action = plain?.let { { PillButton(it.title, { home.selectChip(it) }) } },
-                    )
-                }
-            }, scrollToTop = scrollToTop, indicatorTop = top, gridExtra = shortsCard)
+                    // Always present (empty until YouTube sends chips) so their arrival never shifts the list.
+                    item(key = "chips") { if (home.chips.isNotEmpty()) HomeChips(home.chips, home.chip, home::selectChip) }
+                    if (heroVideo != null) {
+                        item(key = "mobile_hero") {
+                            MobileHeroCard(
+                                video = heroVideo,
+                                onPlay = { onOpen(heroVideo) },
+                                onQueue = { onQueue(heroVideo) },
+                            )
+                        }
+                    }
+                    if (continueWatching.isNotEmpty() && home.chip?.token == null) {
+                        item(key = "mobile_continue") {
+                            MobileContinueWatchingShelf(continueWatching, onOpen)
+                        }
+                    }
+                    if (home.chip?.token == null) {
+                        item(key = "mobile_explore_strip") {
+                            MobileExploreStrip(onPickCategory = onExplore)
+                        }
+                    }
+                    // Only on the plain feed ("All"), never under a topic chip.
+                    val subShorts = lib.subscriptions.shorts
+                    if (subsShorts && home.chip?.token == null && subShorts.isNotEmpty()) item(key = "subShorts") {
+                        SubscriptionShortsRow(subShorts) { i -> onOpenShorts(ShortsList(subShorts, i)) }
+                    }
+                    // A chip whose page held no videos: say so, never a blank page.
+                    val chosen = home.chip
+                    val plain = home.chips.firstOrNull { it.token == null }
+                    if (chosen != null && home.loadedEmpty) item(key = "chipEmpty") {
+                        EmptyState(
+                            icon = Icons.Rounded.VideoLibrary,
+                            title = stringResource(R.string.ui_chip_empty_title),
+                            body = stringResource(R.string.ui_chip_empty_body, chosen.title),
+                            action = plain?.let { { PillButton(it.title, { home.selectChip(it) }) } },
+                        )
+                    }
+                },
+                scrollToTop = scrollToTop, indicatorTop = top, gridExtra = shortsCard,
+            )
             if (showFilters) FeedFiltersSheet(hidden = home.videos.count(FeedFilters::hides), onDismiss = { showFilters = false })
-        } else if (People.isGuest) {
-            GuestHome(lib.top, contentPadding.withTop(top), onOpen, onSearch = onSearch, scrollToTop = scrollToTop, indicatorTop = top)
         } else {
-            LazyColumn(contentPadding = contentPadding.withTop(top)) {
-                item {
-                    EmptyState(
-                        icon = Icons.Rounded.Subscriptions,
-                        title = stringResource(R.string.ui_home_signed_out_title),
-                        body = stringResource(R.string.ui_home_signed_out_body),
-                        action = {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                PillButton(stringResource(R.string.ui_sign_in_with_google), onSignIn)
-                                Spacer(Modifier.height(12.dp))
-                                TextLink(stringResource(R.string.ui_search_instead), onSearch)
-                            }
-                        },
-                    )
-                }
-            }
+            // Guest or signed out: showcase real Trending on YouTube in the cinematic streaming layout.
+            val topFeed = lib.top
+            val trending = topFeed.videos.filterNot(Dismissed::hides)
+            val heroVideo = trending.firstOrNull()
+            val restVideos = if (heroVideo != null) trending.drop(1) else trending
+            FeedList(
+                topFeed, contentPadding.withTop(top), onOpen, videos = restVideos,
+                header = {
+                    if (heroVideo != null) {
+                        item(key = "guest_hero") {
+                            MobileHeroCard(
+                                video = heroVideo,
+                                onPlay = { onOpen(heroVideo) },
+                                onQueue = { onQueue(heroVideo) },
+                            )
+                        }
+                    }
+                    item(key = "guest_explore_strip") {
+                        MobileExploreStrip(onPickCategory = onExplore)
+                    }
+                    if (!People.isGuest) {
+                        item(key = "signed_out_banner") {
+                            MobileSignInBanner(onSignIn = onSignIn)
+                        }
+                    }
+                    if (restVideos.isNotEmpty()) {
+                        item(key = "trending_title") {
+                            SectionTitle(stringResource(R.string.cinematic_shelf_trending))
+                        }
+                    }
+                },
+                scrollToTop = scrollToTop, indicatorTop = top,
+            )
         }
     }
 }

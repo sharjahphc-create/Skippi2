@@ -227,6 +227,7 @@ object People {
         list = list.filterNot { it.id == id }
         if (lastPersonId == id) lastPersonId = activeId
         persist()
+        TvWatchNext.removeForPerson(app, id)
         AppLog.i(TAG, "people: removed $id")
     }
 
@@ -300,6 +301,7 @@ object People {
         CommentFeed.forget()
         (context.applicationContext as SkipiiApplication).shorts.accountStates.clear()
         WidgetUpdater.update(context)
+        TvWatchNext.syncActivePerson(context)
     }
 
     /** Empties every store of [id] (the guest's, on the way in and out). */

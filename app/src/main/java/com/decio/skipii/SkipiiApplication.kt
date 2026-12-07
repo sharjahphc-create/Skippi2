@@ -53,6 +53,8 @@ class SkipiiApplication : Application(), ImageLoaderFactory {
         // A fresh process: widget buttons drawn by one Android killed may still expect a running player; redraw them.
         WidgetUpdater.update(this)
         SavedSession.init(this)
+        // Reconcile Google TV's Continue Watching row with the active person (no-op on phone, empty for Guest).
+        TvWatchNext.syncActivePerson(this)
         Account.init(this)
         Bells.init(this)
         NewVideos.schedule(this)
@@ -60,11 +62,13 @@ class SkipiiApplication : Application(), ImageLoaderFactory {
         ShortsSetting.init(this)
         ShortsBank.init(this)
         AppUpdate.init(this)
+        TvCastHost.init(this)
+        TvCastClient.init(this)
         // Compose state kept in an object must be created here, on the main thread, before any
         // composition. An object first touched on a background thread (BotCheck from PlayerFallback's
         // request) made its state after the player's composition snapshot was taken, and reading it
         // there crashed: "Reading a state that was created after the snapshot was taken" (2026-11-21).
-        listOf<Any>(BotCheck, StreamRecovery, ChannelNames, Dismissed, IncomingLinks, StatusBarOverVideo, SharedVideoTexture, VideoFrames, LiveSetting, LiveReminders, Downloads, WatchedStore, RecentVideos, FeedFilters, SubscriptionGroups, OpenDownloads)
+        listOf<Any>(BotCheck, StreamRecovery, ChannelNames, Dismissed, IncomingLinks, StatusBarOverVideo, SharedVideoTexture, VideoFrames, LiveSetting, LiveReminders, Downloads, WatchedStore, RecentVideos, FeedFilters, SubscriptionGroups, OpenDownloads, TvCastHost, TvCastClient)
             .forEach { it.hashCode() }
         // Stream URLs are bound to the network they were fetched on: forget them on a switch.
         getSystemService(android.net.ConnectivityManager::class.java)?.registerDefaultNetworkCallback(

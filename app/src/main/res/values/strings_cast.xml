@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Phone-to-TV "Play on TV" and remote control strings -->
+    <string name="cast_play_on_tv">Play on TV</string>
+    <string name="cast_connected_to">Playing on %1$s</string>
+    <string name="cast_sheet_title">Play on TV</string>
+    <string name="cast_scanning">Looking for Skipii on your Wi-Fi…</string>
+    <string name="cast_no_tvs_title">No TVs found</string>
+    <string name="cast_no_tvs_body">Open Skipii on your Android TV or Google TV on the same Wi-Fi network.</string>
+    <string name="cast_no_lan_title">Connect to Wi-Fi</string>
+    <string name="cast_no_lan_body">Your phone and TV need to be on the same local Wi-Fi or Ethernet network.</string>
+    <string name="cast_retry">Scan again</string>
+    <string name="cast_paired_badge">Paired</string>
+    <string name="cast_connected_badge">Connected</string>
+    <string name="cast_forget">Forget</string>
+    <string name="cast_disconnect">Disconnect</string>
+    <string name="cast_switch_tv">Switch TV</string>
+
+    <!-- Pairing flow (phone + TV) -->
+    <string name="cast_pair_title">Pair with %1$s</string>
+    <string name="cast_pair_body">Enter the 4-digit code shown on your TV screen.</string>
+    <string name="cast_pair_hint">4-digit code</string>
+    <string name="cast_pair_confirm">Pair</string>
+    <string name="cast_pair_back">Back to TVs</string>
+    <string name="cast_pair_wrong_code">Wrong code. Check the TV and try again.</string>
+    <string name="cast_pair_expired">That code expired. Request a new code on the TV.</string>
+    <string name="cast_pair_locked">Too many tries. Wait a moment before pairing again.</string>
+    <string name="cast_pair_request_new">Show new code on TV</string>
+
+    <!-- Unreachable / error states -->
+    <string name="cast_tv_unreachable">Couldn\'t reach %1$s. Check that Skipii is open and the TV is awake.</string>
+    <string name="cast_unauthorized">Pairing expired on %1$s. Pair again to continue.</string>
+    <string name="cast_sent_video">Sent to %1$s</string>
+    <string name="cast_sent_search">Searching on %1$s</string>
+
+    <!-- Phone remote controls -->
+    <string name="cast_remote_now_playing">On TV</string>
+    <string name="cast_remote_nothing_playing">Nothing playing on TV</string>
+    <string name="cast_remote_send_current">Send \"%1$s\" to TV</string>
+    <string name="cast_remote_back_10">Back 10 seconds</string>
+    <string name="cast_remote_forward_10">Forward 10 seconds</string>
+    <string name="cast_remote_volume">TV Volume</string>
+    <string name="cast_remote_vol_down">Volume down</string>
+    <string name="cast_remote_vol_up">Volume up</string>
+    <string name="cast_remote_search_hint">Search on TV…</string>
+    <string name="cast_remote_search_send">Send search</string>
+
+    <!-- TV pairing UI & sidebar entry -->
+    <string name="tv_cast_sidebar_label">Phone remote</string>
+    <string name="tv_cast_dialog_title">Pair a phone</string>
+    <string name="tv_cast_dialog_subtitle">Open Skipii on a phone on the same Wi-Fi, tap Play on TV, and enter this code.</string>
+    <string name="tv_cast_dialog_requester">%1$s wants to connect</string>
+    <string name="tv_cast_dialog_device_name">Visible as %1$s</string>
+    <string name="tv_cast_dialog_expires">Expires in %1$ds</string>
+    <string name="tv_cast_dialog_new_code">New code</string>
+    <string name="tv_cast_dialog_unpair_all">Forget paired phones (%1$d)</string>
+    <string name="tv_cast_dialog_close">Close</string>
+    <string name="tv_cast_paired_toast">%1$s connected</string>
+    <string name="tv_cast_unpaired_toast">All paired phones removed</string>
+    <string name="tv_cast_phone_sent">Opened from phone</string>
+</resources>

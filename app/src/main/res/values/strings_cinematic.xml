@@ -1,0 +1,75 @@
+<resources>
+    <!-- Cinematic Navigation -->
+    <string name="cinematic_nav_home">Home</string>
+    <string name="cinematic_nav_explore">Explore</string>
+    <string name="cinematic_nav_search">Search</string>
+    <string name="cinematic_nav_subscriptions">Subscriptions</string>
+    <string name="cinematic_nav_shorts">Shorts</string>
+    <string name="cinematic_nav_library">My Library</string>
+    <string name="cinematic_nav_settings">Settings</string>
+
+    <!-- Hero & Video Actions -->
+    <string name="cinematic_play">Play</string>
+    <string name="cinematic_resume">Resume</string>
+    <string name="cinematic_more_info">More Info</string>
+    <string name="cinematic_add_to_queue">Add to Queue</string>
+    <string name="cinematic_in_queue">In Queue</string>
+    <string name="cinematic_watch_later">Watch Later</string>
+    <string name="cinematic_saved">Saved</string>
+    <string name="cinematic_save_to_playlist">Save</string>
+    <string name="cinematic_featured">FEATURED</string>
+    <string name="cinematic_live_badge">LIVE</string>
+    <string name="cinematic_open_channel">Go to Channel</string>
+    <string name="cinematic_share">Share</string>
+    <string name="cinematic_description">About this video</string>
+    <string name="cinematic_show_more">Show more</string>
+    <string name="cinematic_show_less">Show less</string>
+    <string name="cinematic_related_videos">More Like This</string>
+    <string name="cinematic_up_next_queue">Up Next in Queue</string>
+    <string name="cinematic_now_playing">Now Playing</string>
+
+    <!-- Home Shelves -->
+    <string name="cinematic_shelf_continue">Continue Watching</string>
+    <string name="cinematic_shelf_recommended">Recommended for You</string>
+    <string name="cinematic_shelf_trending">Trending on YouTube</string>
+    <string name="cinematic_shelf_subscriptions">Your Subscriptions</string>
+    <string name="cinematic_shelf_popular">Popular Videos</string>
+    <string name="cinematic_shelf_recent">Recently Uploaded</string>
+    <string name="cinematic_shelf_music_ent">Music &amp; Entertainment</string>
+    <string name="cinematic_shelf_watch_again">Watch Again</string>
+    <string name="cinematic_shelf_quick_access">Quick Access</string>
+    <string name="cinematic_shelf_playlists">Your Playlists</string>
+    <string name="cinematic_shelf_downloads">Downloads</string>
+    <string name="cinematic_shelf_history">Watch History</string>
+    <string name="cinematic_shelf_channels">Recommended Channels</string>
+
+    <!-- Explore Categories -->
+    <string name="cinematic_cat_trending">Trending</string>
+    <string name="cinematic_cat_music">Music</string>
+    <string name="cinematic_cat_gaming">Gaming</string>
+    <string name="cinematic_cat_technology">Technology</string>
+    <string name="cinematic_cat_education">Education</string>
+    <string name="cinematic_cat_sports">Sports</string>
+    <string name="cinematic_cat_entertainment">Entertainment</string>
+
+    <!-- TV Search & Subscreens -->
+    <string name="cinematic_search_hint">Search videos, channels, and playlists…</string>
+    <string name="cinematic_search_recent">Recent Searches</string>
+    <string name="cinematic_search_suggestions">Suggestions</string>
+    <string name="cinematic_search_results_for">Results for “%1$s”</string>
+    <string name="cinematic_search_clear">Clear</string>
+    <string name="cinematic_search_load_more">Load more results</string>
+    <string name="cinematic_all_channels">All Channels</string>
+    <string name="cinematic_guest_mode">Guest</string>
+    <string name="cinematic_signed_out">Sign in</string>
+    <string name="cinematic_sign_in_prompt_title">Sign in for your personal library</string>
+    <string name="cinematic_sign_in_prompt_body">Connect your Google account to access subscriptions, watch history, Watch Later, liked videos, and personalized recommendations.</string>
+    <string name="cinematic_shorts_hint_nav">▲ ▼ Next / Previous</string>
+    <string name="cinematic_shorts_hint_play">OK Play / Pause</string>
+    <string name="cinematic_shorts_hint_actions">▶ Actions</string>
+    <string name="cinematic_shorts_hint_back">Back Exit</string>
+    <string name="cinematic_loading">Loading…</string>
+    <string name="cinematic_retry">Try again</string>
+    <string name="cinematic_no_videos">No videos available right now.</string>
+    <string name="cinematic_explore_subtitle">Discover trending streams and curated categories across YouTube</string>
+</resources>

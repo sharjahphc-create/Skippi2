@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 
 val ExpressiveShapes = Shapes(
@@ -459,10 +460,15 @@ object ThemeSettings {
     fun init(context: Context) {
         val p = People.prefs(context, "appearance").also { prefs = it }
         // "#6B6B73" (Tinted, 0.6.11) and "#5B6470" (Spotlight, 0.6.13) were removed: back to the default theme.
-        seed = p.getString("seed", null)?.takeUnless {
-            it.equals("#6B6B73", ignoreCase = true) || it.equals("#5B6470", ignoreCase = true)
-        } ?: if (wallpaperAvailable) null else SEED_CREAM_ROSE
-        val saved = p.getString("mode", "system") ?: "system"
+        val hasSavedSeed = p.contains("seed")
+        seed = if (hasSavedSeed) {
+            p.getString("seed", null)?.takeUnless {
+                it.equals("#6B6B73", ignoreCase = true) || it.equals("#5B6470", ignoreCase = true)
+            }
+        } else {
+            SEED_CINEMATIC
+        }
+        val saved = p.getString("mode", "dark") ?: "dark"
         amoled = p.getBoolean("amoled", saved == "amoled")
         mode = if (saved == "amoled") "dark" else saved
         if (saved == "amoled") p.edit().putString("mode", mode).putBoolean("amoled", true).apply()
@@ -483,6 +489,49 @@ object ThemeSettings {
         prefs?.edit()?.putBoolean("amoled", on)?.apply()
     }
 }
+
+/** Skipii's flagship Cinematic streaming theme: obsidian dark theatre with crimson #E50914 accent. */
+const val SEED_CINEMATIC = "#E50914"
+
+private fun cinematicScheme(dark: Boolean): ColorScheme = if (!dark) lightColorScheme(
+    primary = Color(0xFFD60A15), onPrimary = Color.White,
+    primaryContainer = Color(0xFFFFDAD9), onPrimaryContainer = Color(0xFF410004),
+    secondary = Color(0xFF4A4E5E), onSecondary = Color.White,
+    secondaryContainer = Color(0xFFE3E5EE), onSecondaryContainer = Color(0xFF141720),
+    tertiary = Color(0xFFE50914), onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFECEEF5), onTertiaryContainer = Color(0xFF141720),
+    background = Color(0xFFF6F7FA), onBackground = Color(0xFF0E1017),
+    surface = Color(0xFFF6F7FA), onSurface = Color(0xFF0E1017),
+    surfaceVariant = Color(0xFFE4E6EE), onSurfaceVariant = Color(0xFF525766),
+    surfaceContainerLowest = Color.White, surfaceContainerLow = Color(0xFFFBFCFE),
+    surfaceContainer = Color(0xFFF0F2F7), surfaceContainerHigh = Color(0xFFE6E9F0),
+    surfaceContainerHighest = Color(0xFFDCE0EA),
+    outline = Color(0xFF737887), outlineVariant = Color(0xFFD6DAE4),
+    inverseSurface = Color(0xFF191C25), inverseOnSurface = Color(0xFFFFFFFF),
+    inversePrimary = Color(0xFFFF525A),
+    error = Color(0xFFB3261E), onError = Color.White,
+    errorContainer = Color(0xFFFFDAD5), onErrorContainer = Color(0xFF410E0B),
+) else darkColorScheme(
+    primary = Color(0xFFE50914), onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFF4A080D), onPrimaryContainer = Color(0xFFFFDADA),
+    secondary = Color(0xFFA7AAB5), onSecondary = Color(0xFF08090D),
+    secondaryContainer = Color(0xFF222633), onSecondaryContainer = Color(0xFFFFFFFF),
+    tertiary = Color(0xFFFF4D55), onTertiary = Color(0xFF08090D),
+    tertiaryContainer = Color(0xFF191C25), onTertiaryContainer = Color(0xFFFFFFFF),
+    background = Color(0xFF08090D), onBackground = Color(0xFFFFFFFF),
+    surface = Color(0xFF08090D), onSurface = Color(0xFFFFFFFF),
+    surfaceVariant = Color(0xFF191C25), onSurfaceVariant = Color(0xFFA7AAB5),
+    surfaceContainerLowest = Color(0xFF050608),
+    surfaceContainerLow = Color(0xFF11131A),
+    surfaceContainer = Color(0xFF191C25),
+    surfaceContainerHigh = Color(0xFF222633),
+    surfaceContainerHighest = Color(0xFF2B3040),
+    outline = Color(0xFF737887), outlineVariant = Color(0xFF262B39),
+    inverseSurface = Color(0xFFFFFFFF), inverseOnSurface = Color(0xFF08090D),
+    inversePrimary = Color(0xFFE50914),
+    error = Color(0xFFFF6B6B), onError = Color(0xFF2B0003),
+    errorContainer = Color(0xFF5C0A10), onErrorContainer = Color(0xFFFFDAD6),
+)
 
 /** Skipii's own addition to the Ledgii set: YouTube's red on YouTube's white / near-black. */
 const val SEED_YOUTUBE = "#FF0033"
@@ -556,19 +605,25 @@ private fun lagoonScheme(dark: Boolean): ColorScheme = if (!dark) lightColorSche
     errorContainer = Color(0xFF93000A), onErrorContainer = Color(0xFFFFDAD6),
 )
 
-/** Every pickable theme: Skipii's own (YouTube, Lagoon) first, then Ledgii's in Ledgii's order. */
-val SKIPII_THEMES = listOf(ThemeChoice("YouTube", SEED_YOUTUBE), ThemeChoice("Lagoon", SEED_LAGOON, isNew = true)) + THEME_CHOICES
+/** Every pickable theme: Skipii's Cinematic first, then YouTube, Lagoon, and Ledgii's set. */
+val SKIPII_THEMES = listOf(
+    ThemeChoice("Cinematic", SEED_CINEMATIC, isNew = true),
+    ThemeChoice("YouTube", SEED_YOUTUBE),
+    ThemeChoice("Lagoon", SEED_LAGOON, isNew = true),
+) + THEME_CHOICES
 
 /** The scheme for a choice, also used to paint the theme picker's swatches. */
 fun schemeFor(context: Context, seedHex: String?, dark: Boolean): ColorScheme =
     if (seedHex == null && ThemeSettings.wallpaperAvailable) {
         if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    } else if (seedHex.equals(SEED_CINEMATIC, ignoreCase = true)) {
+        cinematicScheme(dark)
     } else if (seedHex.equals(SEED_YOUTUBE, ignoreCase = true)) {
         youTubeScheme(dark)
     } else if (seedHex.equals(SEED_LAGOON, ignoreCase = true)) {
         lagoonScheme(dark)
     } else {
-        val seedValue = seedHex ?: SEED_CREAM_ROSE
+        val seedValue = seedHex ?: SEED_CINEMATIC
         completeLedgiiScheme(seedValue, seedScheme(seedValue, dark))
     }
 
@@ -600,6 +655,23 @@ fun isDarkTheme(): Boolean = when (ThemeSettings.mode) {
     else -> isSystemInDarkTheme()
 }
 
+val CinematicTypography = Typography(
+    displayLarge = TextStyle(fontFamily = RoundedHeavy, fontWeight = FontWeight.ExtraBold, fontSize = 40.sp, lineHeight = 46.sp, letterSpacing = (-1.2).sp),
+    displayMedium = TextStyle(fontFamily = RoundedHeavy, fontWeight = FontWeight.ExtraBold, fontSize = 32.sp, lineHeight = 38.sp, letterSpacing = (-0.9).sp),
+    headlineLarge = TextStyle(fontFamily = RoundedHeavy, fontWeight = FontWeight.ExtraBold, fontSize = 26.sp, lineHeight = 32.sp, letterSpacing = (-0.7).sp),
+    headlineMedium = TextStyle(fontFamily = RoundedHeavy, fontWeight = FontWeight.ExtraBold, fontSize = 22.sp, lineHeight = 28.sp, letterSpacing = (-0.5).sp),
+    headlineSmall = TextStyle(fontFamily = RoundedHeavy, fontWeight = FontWeight.Bold, fontSize = 19.sp, lineHeight = 24.sp, letterSpacing = (-0.3).sp),
+    titleLarge = TextStyle(fontFamily = RoundedHeavy, fontWeight = FontWeight.Bold, fontSize = 18.sp, lineHeight = 24.sp),
+    titleMedium = TextStyle(fontWeight = FontWeight.Bold, fontSize = 15.sp, lineHeight = 20.sp),
+    titleSmall = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 14.sp, lineHeight = 19.sp),
+    bodyLarge = TextStyle(fontWeight = FontWeight.Medium, fontSize = 15.sp, lineHeight = 22.sp),
+    bodyMedium = TextStyle(fontWeight = FontWeight.Normal, fontSize = 14.sp, lineHeight = 20.sp),
+    bodySmall = TextStyle(fontWeight = FontWeight.Medium, fontSize = 12.sp, lineHeight = 16.sp),
+    labelLarge = TextStyle(fontWeight = FontWeight.Bold, fontSize = 14.sp, lineHeight = 18.sp, letterSpacing = 0.2.sp),
+    labelMedium = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 12.sp, lineHeight = 16.sp, letterSpacing = 0.2.sp),
+    labelSmall = TextStyle(fontWeight = FontWeight.Bold, fontSize = 11.sp, lineHeight = 14.sp, letterSpacing = 0.4.sp),
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SkipiiTheme(content: @Composable () -> Unit) {
@@ -607,7 +679,7 @@ fun SkipiiTheme(content: @Composable () -> Unit) {
     val context = LocalContext.current
     val scheme = themedScheme(context, ThemeSettings.seed, dark)
     SystemBars(dark, scheme.surface)
-    MaterialTheme(colorScheme = scheme, shapes = ExpressiveShapes, typography = Typography()) {
+    MaterialTheme(colorScheme = scheme, shapes = ExpressiveShapes, typography = CinematicTypography) {
         CompositionLocalProvider(
             // No tap ripples anywhere: press feedback is the scale-down from Motion.kt.
             LocalRippleConfiguration provides null,
