@@ -218,6 +218,11 @@ object Account {
         channels
     }
 
+    private fun hasSessionCookies(cookieHeader: String?): Boolean {
+        val names = cookieHeader.orEmpty().split(';').map { it.substringBefore('=').trim() }.toSet()
+        return "SAPISID" in names || "__Secure-3PAPISID" in names
+    }
+
     /**
      * Serializes the active person's YouTube session for encrypted Phone-to-TV transfer.
      * Returns null when signed out, in Guest mode, or missing required cookies. Never log the return value.
@@ -227,7 +232,7 @@ object Account {
         val j = jar
         val p = profile ?: return null
         val cookieHeader = j.cookieHeader()
-        if (!looksSignedIn(cookieHeader)) return null
+        if (!hasSessionCookies(cookieHeader)) return null
         return JSONObject().apply {
             put("cookieHeader", cookieHeader)
             put("clientVersion", j.clientVersion)
@@ -251,7 +256,7 @@ object Account {
         val obj = runCatching { JSONObject(json) }.getOrNull()
             ?: throw IllegalArgumentException("Malformed session payload")
         val cookieHeader = obj.optString("cookieHeader", "")
-        if (!looksSignedIn(cookieHeader)) {
+        if (!hasSessionCookies(cookieHeader)) {
             throw IllegalArgumentException("Incomplete session cookies")
         }
         val importedClientVersion = obj.optString("clientVersion", "").ifBlank { null }

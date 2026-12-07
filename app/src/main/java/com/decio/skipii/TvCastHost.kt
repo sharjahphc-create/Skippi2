@@ -2,6 +2,8 @@ package com.decio.skipii
 
 import android.content.Context
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -14,7 +16,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.net.Inet4Address
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -31,7 +35,7 @@ import java.util.concurrent.Executors
  */
 object TvCastHost {
     private const val TAG = "SkipiiCastHost"
-    private const val SOCKET_TIMEOUT_MS = 4_000
+    private const val SOCKET_TIMEOUT_MS = 10_000
     private const val PREF_TV_ID = "tv_id"
     private const val PREF_CLIENTS = "paired_clients"
 
@@ -127,7 +131,10 @@ object TvCastHost {
             tvName = resolveFriendlyTvName(app)
             val socket = try {
                 // Ephemeral OS-assigned port; every accepted peer is verified against CastLanGuard before reading.
-                ServerSocket(0).apply { reuseAddress = true }
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(0))
+                }
             } catch (e: Exception) {
                 AppLog.w(TAG, "couldn't open TV cast socket: ${e.javaClass.simpleName}")
                 return
@@ -283,7 +290,7 @@ object TvCastHost {
     private fun handleClient(client: Socket) {
         try {
             client.soTimeout = SOCKET_TIMEOUT_MS
-            val req = CastHttpCodec.readRequest(client.getInputStream())
+            val req = CastHttpCodec.readRequest(BufferedInputStream(client.getInputStream(), 8192))
             if (req == null) {
                 CastHttpCodec.writeJsonResponse(client.getOutputStream(), 400, "Bad Request", JSONObject().put("error", "bad_request"))
                 return
@@ -468,6 +475,12 @@ object TvCastHost {
                             signInSeq++
                             signInSuccessEvent = SignInSuccessEvent(signInSeq, accountName)
                         }
+                    } else if (signInDialogOpen) {
+                        val fresh = pairing.startChallenge(requesterName = null, forceNew = true)
+                        mainHandler.post {
+                            activeChallenge = fresh
+                            signInAwaitingSession = false
+                        }
                     }
                     CastHttpCodec.writeJsonResponse(out, resp.statusCode, resp.statusText, resp.body)
                 }
@@ -580,24 +593,57 @@ object TvCastHost {
         return CastProtocol.sanitizeName(raw, "Android TV")
     }
 
-    /** Picks an active LAN IPv4 address for the backup QR code (preferring non-loopback site-local addresses). */
-    private fun resolveLanIpv4(): String? = runCatching {
-        val candidates = mutableListOf<String>()
-        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
-        while (interfaces.hasMoreElements()) {
-            val nif = interfaces.nextElement()
-            if (!nif.isUp || nif.isLoopback) continue
-            val addrs = nif.inetAddresses
-            while (addrs.hasMoreElements()) {
-                val addr = addrs.nextElement()
-                if (addr is Inet4Address && !addr.isLoopbackAddress && CastLanGuard.isLanAddress(addr)) {
-                    addr.hostAddress?.let { candidates.add(it) }
+    /**
+     * Picks the TV's active Wi-Fi/Ethernet LAN IPv4 address for the backup QR code.
+     * Queries ConnectivityManager LinkProperties first so virtual/Wi-Fi-Direct interfaces (like p2p0 on Sony TVs)
+     * never shadow the real wlan0/eth0 LAN address.
+     */
+    private fun resolveLanIpv4(): String? {
+        val ctx = appContext
+        if (ctx != null) {
+            runCatching {
+                val cm = ctx.getSystemService(ConnectivityManager::class.java)
+                val networks = buildList {
+                    cm?.activeNetwork?.let { add(it) }
+                    @Suppress("DEPRECATION")
+                    cm?.allNetworks?.forEach { if (it !in this) add(it) }
+                }
+                for (net in networks) {
+                    val caps = cm?.getNetworkCapabilities(net) ?: continue
+                    val isLan = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    if (!isLan) continue
+                    val lp = cm.getLinkProperties(net) ?: continue
+                    val ipv4 = lp.linkAddresses
+                        .map { it.address }
+                        .firstOrNull { it is Inet4Address && !it.isLoopbackAddress && CastLanGuard.isLanAddress(it) }
+                        ?.hostAddress
+                    if (!ipv4.isNullOrBlank()) return ipv4
                 }
             }
         }
-        candidates.firstOrNull { it.startsWith("192.168.") || it.startsWith("10.") || it.startsWith("172.") }
-            ?: candidates.firstOrNull()
-    }.getOrNull()
+        return runCatching {
+            val preferred = mutableListOf<String>()
+            val fallback = mutableListOf<String>()
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
+            while (interfaces.hasMoreElements()) {
+                val nif = interfaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val ifaceName = nif.name.orEmpty().lowercase()
+                val isPrimaryLan = ifaceName.startsWith("wlan") || ifaceName.startsWith("eth")
+                val isVirtual = ifaceName.startsWith("p2p") || ifaceName.startsWith("dummy") || ifaceName.startsWith("rmnet")
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && CastLanGuard.isLanAddress(addr)) {
+                        val ip = addr.hostAddress ?: continue
+                        if (isPrimaryLan) preferred.add(ip) else if (!isVirtual) fallback.add(ip)
+                    }
+                }
+            }
+            preferred.firstOrNull() ?: fallback.firstOrNull()
+        }.getOrNull()
+    }
 
     private fun parseJsonOrEmpty(raw: String): JSONObject = parseJsonOrNull(raw) ?: JSONObject()
 

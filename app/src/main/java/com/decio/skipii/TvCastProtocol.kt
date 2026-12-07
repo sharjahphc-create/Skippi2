@@ -420,11 +420,44 @@ data class CastHttpRequest(
     }
 }
 
+data class CastHttpResponse(
+    val statusCode: Int,
+    val headers: Map<String, String>,
+    val body: String,
+)
+
 /**
  * Tiny bounded HTTP/1.1 parser & serializer for the TV's LAN control socket.
- * Caps headers and body strictly to keep a malformed LAN packet from exhausting memory.
+ * Used by both TvCastHost (server) and TvCastClient (LAN-only client) so LAN traffic never hits
+ * Android's cleartext NetworkSecurityPolicy block while keeping public HTTPS strict.
  */
 object CastHttpCodec {
+    fun writeRequest(
+        output: OutputStream,
+        method: String,
+        path: String,
+        hostHeader: String,
+        bearerToken: String?,
+        bodyBytes: ByteArray = ByteArray(0),
+    ) {
+        val header = buildString {
+            append(method).append(' ').append(path).append(" HTTP/1.1\r\n")
+            append("Host: ").append(hostHeader).append("\r\n")
+            if (bearerToken != null) {
+                append("Authorization: Bearer ").append(bearerToken).append("\r\n")
+            }
+            if (bodyBytes.isNotEmpty() || method == "POST") {
+                append("Content-Type: application/json; charset=utf-8\r\n")
+                append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+            }
+            append("Connection: close\r\n")
+            append("\r\n")
+        }.toByteArray(Charsets.US_ASCII)
+        output.write(header)
+        if (bodyBytes.isNotEmpty()) output.write(bodyBytes)
+        output.flush()
+    }
+
     fun readRequest(input: InputStream): CastHttpRequest? {
         val requestLine = readLineBounded(input, CastProtocol.MAX_HEADER_LINE_BYTES) ?: return null
         if (requestLine.isBlank()) return null
@@ -433,37 +466,42 @@ object CastHttpCodec {
         val method = parts[0].uppercase(Locale.US)
         val path = parts[1].substringBefore('?')
 
-        val headers = LinkedHashMap<String, String>()
-        var count = 0
-        while (count < CastProtocol.MAX_HEADERS) {
-            val line = readLineBounded(input, CastProtocol.MAX_HEADER_LINE_BYTES) ?: return null
-            if (line.isEmpty()) break
-            val colon = line.indexOf(':')
-            if (colon > 0) {
-                val key = line.substring(0, colon).trim().lowercase(Locale.US)
-                val value = line.substring(colon + 1).trim()
-                headers[key] = value
-            }
-            count++
-        }
-
+        val headers = readHeaders(input) ?: return null
         val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
         if (contentLength < 0 || contentLength > CastProtocol.MAX_REQUEST_BYTES) return null
 
         val body = if (contentLength > 0) {
-            val buf = ByteArray(contentLength)
-            var offset = 0
-            while (offset < contentLength) {
-                val n = input.read(buf, offset, contentLength - offset)
-                if (n < 0) return null
-                offset += n
-            }
-            String(buf, Charsets.UTF_8)
+            val bytes = readExact(input, contentLength) ?: return null
+            String(bytes, Charsets.UTF_8)
         } else {
             ""
         }
 
         return CastHttpRequest(method = method, path = path, headers = headers, body = body)
+    }
+
+    fun readResponse(input: InputStream): CastHttpResponse? {
+        val statusLine = readLineBounded(input, CastProtocol.MAX_HEADER_LINE_BYTES) ?: return null
+        if (!statusLine.startsWith("HTTP/", ignoreCase = true)) return null
+        val parts = statusLine.split(' ')
+        if (parts.size < 2) return null
+        val statusCode = parts[1].toIntOrNull() ?: return null
+
+        val headers = readHeaders(input) ?: return null
+        val declaredLen = headers["content-length"]?.toIntOrNull()
+        val bodyBytes = when {
+            declaredLen != null -> {
+                if (declaredLen < 0 || declaredLen > CastProtocol.MAX_REQUEST_BYTES) return null
+                if (declaredLen == 0) ByteArray(0) else readExact(input, declaredLen) ?: return null
+            }
+            else -> readBoundedToEof(input, CastProtocol.MAX_REQUEST_BYTES) ?: return null
+        }
+
+        return CastHttpResponse(
+            statusCode = statusCode,
+            headers = headers,
+            body = String(bodyBytes, Charsets.UTF_8),
+        )
     }
 
     fun writeJsonResponse(output: OutputStream, statusCode: Int, reason: String, json: JSONObject) {
@@ -479,6 +517,46 @@ object CastHttpCodec {
         output.write(header)
         output.write(bodyBytes)
         output.flush()
+    }
+
+    private fun readHeaders(input: InputStream): Map<String, String>? {
+        val headers = LinkedHashMap<String, String>()
+        var count = 0
+        while (count < CastProtocol.MAX_HEADERS) {
+            val line = readLineBounded(input, CastProtocol.MAX_HEADER_LINE_BYTES) ?: return null
+            if (line.isEmpty()) break
+            val colon = line.indexOf(':')
+            if (colon > 0) {
+                val key = line.substring(0, colon).trim().lowercase(Locale.US)
+                val value = line.substring(colon + 1).trim()
+                headers[key] = value
+            }
+            count++
+        }
+        return headers
+    }
+
+    private fun readExact(input: InputStream, length: Int): ByteArray? {
+        val buf = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val n = input.read(buf, offset, length - offset)
+            if (n < 0) return null
+            offset += n
+        }
+        return buf
+    }
+
+    private fun readBoundedToEof(input: InputStream, maxBytes: Int): ByteArray? {
+        val out = ByteArrayOutputStream(512)
+        val chunk = ByteArray(2048)
+        while (true) {
+            val n = input.read(chunk)
+            if (n < 0) break
+            if (out.size() + n > maxBytes) return null
+            out.write(chunk, 0, n)
+        }
+        return out.toByteArray()
     }
 
     private fun readLineBounded(input: InputStream, maxBytes: Int): String? {

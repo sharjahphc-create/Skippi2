@@ -232,4 +232,109 @@ class TvPhoneSignInTest {
         assertNotNull(parsedPayload)
         assertEquals(bigSession, TvSignInCrypto.decryptFromPhone(tvKeyPair.private, parsedPayload!!))
     }
+
+    @Test
+    fun loopbackTcpEndToEnd_pairingSignInAndPlayCommand() {
+        val pairing = CastPairingManager()
+        val keyStore = TvSignInKeyStore()
+        val receivedCommands = mutableListOf<CastCommand>()
+        var importedSession: String? = null
+
+        val server = java.net.ServerSocket().apply {
+            reuseAddress = true
+            bind(java.net.InetSocketAddress("127.0.0.1", 0))
+        }
+        val port = server.localPort
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val client = try {
+                    server.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                client.use { s ->
+                    val req = CastHttpCodec.readRequest(java.io.BufferedInputStream(s.getInputStream())) ?: return@use
+                    val out = s.getOutputStream()
+                    when {
+                        req.method == "POST" && req.path == "/pair/start" -> {
+                            val ch = pairing.startChallenge("Samsung", forceNew = false)!!
+                            CastHttpCodec.writeJsonResponse(out, 200, "OK", JSONObject().put("codeForTest", ch.code))
+                        }
+                        req.method == "POST" && req.path == "/pair/confirm" -> {
+                            val b = JSONObject(req.body)
+                            val res = pairing.confirmPairing(b.getString("code"), b.getString("clientId"), b.getString("deviceName"))
+                            val paired = res as PairConfirmResult.Paired
+                            CastHttpCodec.writeJsonResponse(out, 200, "OK", JSONObject().put("token", paired.token).put("tvId", "tv-1").put("tvName", "KD-49X7500F"))
+                        }
+                        req.method == "POST" && req.path == "/signin/start" -> {
+                            val r = TvSignInRouter.handleStart(req, pairing, keyStore)
+                            CastHttpCodec.writeJsonResponse(out, r.statusCode, r.statusText, r.body)
+                        }
+                        req.method == "POST" && req.path == "/signin/push" -> {
+                            val r = TvSignInRouter.handlePush(req, pairing, keyStore) { plain ->
+                                importedSession = plain
+                                Result.success("Sharjah PHC")
+                            }
+                            CastHttpCodec.writeJsonResponse(out, r.statusCode, r.statusText, r.body)
+                        }
+                        req.method == "POST" && req.path == "/command" -> {
+                            assertNotNull(pairing.verifyBearer(req.bearerToken()))
+                            val cmd = CastCommand.parse(JSONObject(req.body))!!
+                            receivedCommands.add(cmd)
+                            CastHttpCodec.writeJsonResponse(out, 200, "OK", JSONObject().put("ok", true))
+                        }
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        fun send(path: String, body: JSONObject, token: String? = null): CastHttpResponse {
+            java.net.Socket().use { s ->
+                s.soTimeout = 4_000
+                s.connect(java.net.InetSocketAddress("127.0.0.1", port), 4_000)
+                CastHttpCodec.writeRequest(
+                    output = java.io.BufferedOutputStream(s.getOutputStream()),
+                    method = "POST",
+                    path = path,
+                    hostHeader = "127.0.0.1:$port",
+                    bearerToken = token,
+                    bodyBytes = body.toString().toByteArray(Charsets.UTF_8),
+                )
+                return CastHttpCodec.readResponse(java.io.BufferedInputStream(s.getInputStream()))!!
+            }
+        }
+
+        try {
+            // 1. Pair via 4-digit code
+            val startPair = send("/pair/start", JSONObject().put("deviceName", "Samsung"))
+            assertEquals(200, startPair.statusCode)
+            val code = JSONObject(startPair.body).getString("codeForTest")
+
+            val confirmPair = send("/pair/confirm", JSONObject().put("code", code).put("clientId", "phone-1").put("deviceName", "Samsung"))
+            assertEquals(200, confirmPair.statusCode)
+            val token = JSONObject(confirmPair.body).getString("token")
+
+            // 2. Phone-to-TV encrypted sign-in
+            val signInStart = send("/signin/start", JSONObject(), token)
+            assertEquals(200, signInStart.statusCode)
+            val tvPubKey = JSONObject(signInStart.body).getString("tvPublicKey")
+
+            val session = sampleSessionJson()
+            val encrypted = TvSignInCrypto.encryptForTv(tvPubKey, session)
+            val signInPush = send("/signin/push", encrypted.toJson(), token)
+            assertEquals(200, signInPush.statusCode)
+            assertEquals("Sharjah PHC", JSONObject(signInPush.body).getString("name"))
+            assertEquals(session, importedSession)
+
+            // 3. Play on TV command
+            val playCmd = CastCommand.Play(videoId = "dQw4w9WgXcQ", positionMs = 42_000L, title = "Test Video")
+            val cmdResp = send("/command", playCmd.toJson(), token)
+            assertEquals(200, cmdResp.statusCode)
+            assertEquals(1, receivedCommands.size)
+            assertEquals(playCmd, receivedCommands.first())
+        } finally {
+            server.close()
+            serverThread.join(1_000)
+        }
+    }
 }

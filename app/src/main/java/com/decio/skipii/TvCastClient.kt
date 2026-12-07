@@ -2,6 +2,7 @@ package com.decio.skipii
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -15,41 +16,34 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 /**
  * Phone-side discovery, 4-digit pairing, and LAN remote client for "Play on TV".
  * Discovers `_skipii._tcp.` services on Wi-Fi / Ethernet via [NsdManager], stores paired bearer tokens
- * encrypted in [SecureStore], and talks to the TV's local listener over short-timeout LAN HTTP calls.
+ * encrypted in [SecureStore], and talks to the TV's local listener over LAN-guarded TCP sockets using
+ * [CastHttpCodec] (routing over the Wi-Fi/Ethernet interface and avoiding Android's cleartext HTTP block).
  */
 object TvCastClient {
     private const val TAG = "SkipiiCastClient"
     private const val PREF_CLIENT_ID = "phone_client_id"
     private const val PREF_TOKENS = "tv_tokens"
-    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    private const val DEFAULT_CONNECT_TIMEOUT_MS = 4_000
+    private const val DEFAULT_READ_TIMEOUT_MS = 6_000
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val discoveryLock = Any()
     private val resolveExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "SkipiiCastResolve").apply { isDaemon = true } }
-
-    // Short LAN timeouts so an asleep or closed TV fails fast with a clear message instead of hanging the sheet.
-    private val http: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(2_500, TimeUnit.MILLISECONDS)
-        .readTimeout(3_500, TimeUnit.MILLISECONDS)
-        .writeTimeout(3_500, TimeUnit.MILLISECONDS)
-        .retryOnConnectionFailure(false)
-        .build()
 
     private var appContext: Context? = null
     private var store: SecureStore? = null
@@ -107,11 +101,23 @@ object TvCastClient {
 
     fun isPaired(tvId: String): Boolean = tvId in pairedTvIds
 
-    fun hasLanConnection(context: Context? = appContext): Boolean {
-        val ctx = context ?: return false
-        val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return false
-        val active = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(active) ?: return false
+    fun hasLanConnection(context: Context? = appContext): Boolean = findLanNetwork(context) != null
+
+    /**
+     * Finds the active Wi-Fi or Ethernet [Network] so LAN sockets bind directly to Wi-Fi/Ethernet
+     * even when 5G/cellular is simultaneously active on the phone.
+     */
+    private fun findLanNetwork(context: Context? = appContext): Network? {
+        val ctx = context ?: return null
+        val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return null
+        val active = cm.activeNetwork
+        if (active != null && isLanNetwork(cm, active)) return active
+        @Suppress("DEPRECATION")
+        return cm.allNetworks.firstOrNull { isLanNetwork(cm, it) }
+    }
+
+    private fun isLanNetwork(cm: ConnectivityManager, network: Network): Boolean {
+        val caps = cm.getNetworkCapabilities(network) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
     }
@@ -318,7 +324,8 @@ object TvCastClient {
                         false
                     } else {
                         val resolvedId = res.json.optString("tvId", tv.id).ifBlank { tv.id }
-                        val resolvedTv = tv.copy(id = resolvedId)
+                        val resolvedName = res.json.optString("tvName", tv.name).ifBlank { tv.name }
+                        val resolvedTv = tv.copy(id = resolvedId, name = resolvedName)
                         savedTokens[resolvedId] = token
                         persistTokens()
                         pairingTarget = null
@@ -538,12 +545,8 @@ object TvCastClient {
     private suspend fun pingTv(tv: DiscoveredTv, token: String?): ApiResult =
         getJson(tv, "/ping", token)
 
-    private suspend fun getJson(tv: DiscoveredTv, path: String, token: String?): ApiResult = withContext(Dispatchers.IO) {
-        val url = buildLanUrl(tv, path) ?: return@withContext ApiResult.NetworkError
-        val builder = Request.Builder().url(url).get()
-        if (token != null) builder.header("Authorization", "Bearer $token")
-        executeJson(builder.build())
-    }
+    private suspend fun getJson(tv: DiscoveredTv, path: String, token: String?): ApiResult =
+        executeLanHttp(tv, method = "GET", path = path, payload = null, token = token, readTimeoutMs = null)
 
     private suspend fun postJson(
         tv: DiscoveredTv,
@@ -551,43 +554,73 @@ object TvCastClient {
         payload: JSONObject,
         token: String?,
         readTimeoutMs: Long? = null,
-    ): ApiResult = withContext(Dispatchers.IO) {
-        val url = buildLanUrl(tv, path) ?: return@withContext ApiResult.NetworkError
-        val builder = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody(JSON_MEDIA))
-        if (token != null) builder.header("Authorization", "Bearer $token")
-        executeJson(builder.build(), readTimeoutMs)
-    }
+    ): ApiResult = executeLanHttp(tv, method = "POST", path = path, payload = payload, token = token, readTimeoutMs = readTimeoutMs)
 
-    private fun executeJson(request: Request, readTimeoutMs: Long? = null): ApiResult {
-        val client = if (readTimeoutMs != null) {
-            http.newBuilder().readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS).build()
-        } else {
-            http
-        }
-        return try {
-            client.newCall(request).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                val json = runCatching { JSONObject(raw) }.getOrNull()
-                if (resp.isSuccessful && json != null) {
+    /**
+     * Executes a single LAN-only HTTP/1.1 JSON exchange over a raw TCP socket bound to the Wi-Fi/Ethernet
+     * network when available. This guarantees:
+     * 1) No Android 9+ cleartext `NetworkSecurityPolicy` rejection on private LAN IPs while keeping public HTTPS strict.
+     * 2) Reliable Wi-Fi routing even when cellular 5G is also connected.
+     * 3) Strict [CastLanGuard] verification before connecting.
+     */
+    private suspend fun executeLanHttp(
+        tv: DiscoveredTv,
+        method: String,
+        path: String,
+        payload: JSONObject?,
+        token: String?,
+        readTimeoutMs: Long?,
+    ): ApiResult = withContext(Dispatchers.IO) {
+        if (tv.port !in 1..65535) return@withContext ApiResult.NetworkError
+        val addr = runCatching { InetAddress.getByName(tv.host) }.getOrNull() ?: return@withContext ApiResult.NetworkError
+        if (!CastLanGuard.isLanAddress(addr)) return@withContext ApiResult.NetworkError
+
+        val hostHeader = if (tv.host.contains(':')) "[${tv.host}]:${tv.port}" else "${tv.host}:${tv.port}"
+        val bodyBytes = payload?.toString()?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
+        val timeoutMs = (readTimeoutMs?.toInt() ?: DEFAULT_READ_TIMEOUT_MS).coerceIn(2_000, 15_000)
+        val lanNet = findLanNetwork()
+
+        fun attempt(socket: Socket): ApiResult {
+            socket.use { s ->
+                s.soTimeout = timeoutMs
+                s.connect(InetSocketAddress(addr, tv.port), DEFAULT_CONNECT_TIMEOUT_MS)
+                val out = BufferedOutputStream(s.getOutputStream(), 8192)
+                CastHttpCodec.writeRequest(
+                    output = out,
+                    method = method,
+                    path = path,
+                    hostHeader = hostHeader,
+                    bearerToken = token,
+                    bodyBytes = bodyBytes,
+                )
+                val resp = CastHttpCodec.readResponse(BufferedInputStream(s.getInputStream(), 8192))
+                    ?: return ApiResult.NetworkError
+                val json = runCatching { JSONObject(resp.body) }.getOrNull()
+                return if (resp.statusCode in 200..299 && json != null) {
                     ApiResult.Ok(json)
                 } else {
-                    ApiResult.HttpError(resp.code, json)
+                    ApiResult.HttpError(resp.statusCode, json)
                 }
             }
-        } catch (_: IOException) {
+        }
+
+        try {
+            if (lanNet != null) {
+                try {
+                    return@withContext attempt(lanNet.socketFactory.createSocket())
+                } catch (e: IOException) {
+                    // Some OEMs/VPN configs reject bound socketFactory; retry once with default socket.
+                    AppLog.w(TAG, "LAN bound socket $method $path failed (${e.javaClass.simpleName}), retrying default")
+                }
+            }
+            attempt(Socket())
+        } catch (e: IOException) {
+            AppLog.w(TAG, "LAN $method $path failed: ${e.javaClass.simpleName}")
             ApiResult.NetworkError
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLog.w(TAG, "LAN $method $path error: ${e.javaClass.simpleName}")
             ApiResult.NetworkError
         }
-    }
-
-    private fun buildLanUrl(tv: DiscoveredTv, path: String): String? {
-        val addr = runCatching { InetAddress.getByName(tv.host) }.getOrNull() ?: return null
-        if (!CastLanGuard.isLanAddress(addr)) return null
-        val hostPart = if (tv.host.contains(':')) "[${tv.host}]" else tv.host
-        return "http://$hostPart:${tv.port}$path"
     }
 
     private fun resolveDiscoveredService(manager: NsdManager, info: NsdServiceInfo) {
