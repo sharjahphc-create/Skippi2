@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.ManageAccounts
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
@@ -175,6 +176,8 @@ object PeopleUi {
     var openPeople by mutableStateOf(false)
     /** Settings was asked for (the picker's Settings). */
     var openSettings by mutableStateOf(false)
+    /** Phone "Sign in a TV" bottom sheet was asked for (from Settings or the account sheet). */
+    var openSignInTv by mutableStateOf(false)
     /** After switching to someone just added with Google: the window opens Google's sign-in page. */
     var signInNext by mutableStateOf(false)
     /** A message for the window to show (e.g. a lock that wasn't passed). */
@@ -431,6 +434,12 @@ private fun PickerCard(activity: Activity) {
             }
             PickerButton(Icons.Rounded.ManageAccounts, stringResource(R.string.people_manage), Modifier.weight(1f)) {
                 PeoplePicker.close(); PeopleUi.openPeople = true
+            }
+        }
+        if (!LocalWindowLayout.current.tv) {
+            Spacer(Modifier.height(6.dp))
+            PickerButton(Icons.Rounded.Tv, stringResource(R.string.phone_signin_tv_title), Modifier.fillMaxWidth()) {
+                PeoplePicker.close(); PeopleUi.openSignInTv = true
             }
         }
     }
@@ -977,6 +986,12 @@ fun PersonSheet(activity: Activity, id: String, onSignIn: () -> Unit, onSignedOu
             }
             if (active && signedIn) {
                 BigButton(stringResource(R.string.people_channel_switch), primary = false) { channels = true }
+                Spacer(Modifier.height(8.dp))
+            }
+            if (active && !LocalWindowLayout.current.tv) {
+                BigButton(stringResource(R.string.phone_signin_tv_title), primary = false) {
+                    saveName(); onDismiss(); PeopleUi.openSignInTv = true
+                }
                 Spacer(Modifier.height(8.dp))
             }
             // Their Google account.

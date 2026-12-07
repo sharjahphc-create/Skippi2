@@ -103,6 +103,9 @@ dependencies {
     implementation("androidx.window:window:1.3.0")
     // Google TV / Android TV "Continue Watching" row (TvWatchNext.kt, WatchNextProgram).
     implementation("androidx.tvprovider:tvprovider:1.0.0")
+    // TV "Sign in with your phone" backup QR code generation and zero-permission phone QR scan.
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 
     // Parser tests run on the JVM against real InnerTube responses (src/test/resources).
     testImplementation("junit:junit:4.13.2")

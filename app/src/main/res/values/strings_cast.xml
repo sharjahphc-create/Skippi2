@@ -58,4 +58,32 @@
     <string name="tv_cast_paired_toast">%1$s connected</string>
     <string name="tv_cast_unpaired_toast">All paired phones removed</string>
     <string name="tv_cast_phone_sent">Opened from phone</string>
+
+    <!-- TV "Sign in with your phone" & Phone "Sign in a TV" -->
+    <string name="tv_signin_with_phone">Sign in with your phone</string>
+    <string name="tv_signin_dialog_title">Sign in with your phone</string>
+    <string name="tv_signin_dialog_subtitle">Open Skipii on your phone and tap Sign in a TV</string>
+    <string name="tv_signin_dialog_countdown">Code expires in %1$s</string>
+    <string name="tv_signin_dialog_expired">Code expired</string>
+    <string name="tv_signin_dialog_completing">Completing sign-in…</string>
+    <string name="tv_signin_dialog_cancel">Cancel</string>
+    <string name="tv_signin_dialog_qr_caption">Or scan with Skipii on your phone</string>
+    <string name="tv_signin_dialog_qr_desc">QR code to sign in to this TV from Skipii on your phone</string>
+    <string name="tv_signin_signed_in_as">Signed in as %1$s</string>
+    <string name="tv_signin_push_failed">Couldn\'t sign in the TV. Try again.</string>
+
+    <string name="phone_signin_tv_title">Sign in a TV</string>
+    <string name="phone_signin_tv_subtitle">Send your YouTube account to Skipii on Android TV</string>
+    <string name="phone_signin_tv_need_account_title">Sign in on your phone first</string>
+    <string name="phone_signin_tv_need_account_body">Sign in to your Google account on this phone, then use it to sign in your TV without typing a password on the remote.</string>
+    <string name="phone_signin_tv_as_account">Signing in as %1$s</string>
+    <string name="phone_signin_tv_pick_tv">Choose your TV on Wi-Fi</string>
+    <string name="phone_signin_tv_scan_qr">Scan QR instead</string>
+    <string name="phone_signin_tv_code_body">Enter the 4-digit code shown on %1$s.</string>
+    <string name="phone_signin_tv_send_button">Sign in TV</string>
+    <string name="phone_signin_tv_sending">Signing in %1$s…</string>
+    <string name="phone_signin_tv_success">Signed in %1$s as %2$s</string>
+    <string name="phone_signin_tv_qr_invalid">That QR code isn\'t a valid Skipii TV sign-in code.</string>
+    <string name="phone_signin_tv_qr_unavailable">QR scanner isn\'t available on this phone. Select your TV from the list instead.</string>
+    <string name="phone_signin_tv_search_words">TV Google TV Android TV QR code pair sign in phone</string>
 </resources>

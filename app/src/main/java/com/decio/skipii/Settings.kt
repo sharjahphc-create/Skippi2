@@ -118,6 +118,7 @@ import androidx.compose.material.icons.rounded.SwitchAccount
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.ZoomOutMap
 import androidx.compose.material.icons.rounded.BrightnessMedium
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -607,6 +608,19 @@ private fun SearchField(query: String, onQuery: (String) -> Unit, focus: FocusRe
 @Composable
 private fun FrontPage(player: PlayerState, entered: Boolean, selected: SettingsPage?, onOpen: (SettingsPage) -> Unit) {
     Box(Modifier.riseIn(entered, 2)) { AccountCard { onOpen(SettingsPage.Account) } }
+    if (!LocalWindowLayout.current.tv) {
+        Box(Modifier.padding(top = 10.dp).riseIn(entered, 2)) {
+            Joined(1) { _, shape ->
+                LinkSetting(
+                    key = "sign_in_tv",
+                    shape = shape,
+                    icon = Icons.Rounded.Tv,
+                    title = stringResource(R.string.phone_signin_tv_title),
+                    line = stringResource(R.string.phone_signin_tv_subtitle),
+                ) { PeopleUi.openSignInTv = true }
+            }
+        }
+    }
     Box(Modifier.riseIn(entered, 3)) { QuickToggles(player) }
     Column(Modifier.riseIn(entered, 4)) {
         GroupLabel(stringResource(R.string.settings_group_watching))
@@ -1069,6 +1083,7 @@ private fun entries(): List<Entry> = buildList {
     Bells.on.values.forEach { ch -> ch.name?.let { add(Entry(nt, "bell_${ch.id}", it, listOf(str(R.string.settings_bell_line)))) } }
     val pp = SettingsPage.Account
     add(Entry(pp, "account", str(if (Account.signedIn) R.string.ui_sign_out else R.string.ui_sign_in), listOfNotNull(Account.profile?.name, "Google", str(R.string.settings_account), str(R.string.people_channel_switch), "YouTube")))
+    add(Entry(pp, "sign_in_tv", str(R.string.phone_signin_tv_title), listOf(str(R.string.phone_signin_tv_subtitle), str(R.string.phone_signin_tv_search_words))))
     add(Entry(pp, "people_add", str(R.string.people_add_person), listOf(str(R.string.people_guest), str(R.string.people_switch_to), str(R.string.people_kept_title))))
     add(Entry(pp, "notify_everyone", str(R.string.people_notify_title), listOf(str(R.string.people_notify_everyone), str(R.string.people_notify_active))))
     val ab = SettingsPage.About
@@ -1082,7 +1097,7 @@ private fun entries(): List<Entry> = buildList {
 private fun fold(s: String) = Normalizer.normalize(s, Normalizer.Form.NFD).replace(Regex("\\p{Mn}+"), "").lowercase()
 
 /** Rows a TV doesn't show (PlaybackPage): never found by a search there. */
-private val PhoneOnlyRows = setOf("controls", "chapters", "pip", "zoom", "swipe_brightness", "swipe_volume", "live", "links")
+private val PhoneOnlyRows = setOf("controls", "chapters", "pip", "zoom", "swipe_brightness", "swipe_volume", "live", "links", "sign_in_tv")
 
 private fun hits(query: String, tv: Boolean = false): List<Hit> {
     val q = fold(query.trim())
@@ -2090,22 +2105,33 @@ private fun PeoplePage(onSignIn: () -> Unit, onSignedOut: () -> Unit) {
 
     GroupLabel(stringResource(R.string.people_google_title, People.active.displayName))
     val profile = Account.profile
+    val tv = LocalWindowLayout.current.tv
     when {
         People.isGuest -> Joined(1) { _, shape ->
             SettingBox("account", shape) {
                 Text(stringResource(R.string.people_guest_google), color = c.onSurfaceVariant, fontSize = 14.sp, lineHeight = 20.sp)
             }
         }
-        profile == null -> Joined(1) { _, shape ->
-            SettingBox("account", shape, padding = 20.dp) {
-                Text(stringResource(R.string.ui_account_pitch_body), color = c.onSurfaceVariant, fontSize = 14.sp, lineHeight = 20.sp)
-                Spacer(Modifier.height(18.dp))
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    PillButton(stringResource(R.string.ui_sign_in_with_google), onSignIn)
+        profile == null -> Joined(if (tv) 1 else 2) { i, shape ->
+            if (i == 0) {
+                SettingBox("account", shape, padding = 20.dp) {
+                    Text(stringResource(R.string.ui_account_pitch_body), color = c.onSurfaceVariant, fontSize = 14.sp, lineHeight = 20.sp)
+                    Spacer(Modifier.height(18.dp))
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        PillButton(stringResource(R.string.ui_sign_in_with_google), onSignIn)
+                    }
                 }
+            } else {
+                LinkSetting(
+                    key = "sign_in_tv",
+                    shape = shape,
+                    icon = Icons.Rounded.Tv,
+                    title = stringResource(R.string.phone_signin_tv_title),
+                    line = stringResource(R.string.phone_signin_tv_subtitle),
+                ) { PeopleUi.openSignInTv = true }
             }
         }
-        else -> Joined(2) { i, shape ->
+        else -> Joined(if (tv) 2 else 3) { i, shape ->
             if (i == 0) {
                 SettingBox("account", shape, padding = 20.dp) {
                     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -2125,6 +2151,14 @@ private fun PeoplePage(onSignIn: () -> Unit, onSignedOut: () -> Unit) {
                         }
                     }
                 }
+            } else if (i == 1 && !tv) {
+                LinkSetting(
+                    key = "sign_in_tv",
+                    shape = shape,
+                    icon = Icons.Rounded.Tv,
+                    title = stringResource(R.string.phone_signin_tv_title),
+                    line = stringResource(R.string.phone_signin_tv_subtitle),
+                ) { PeopleUi.openSignInTv = true }
             } else {
                 SettingBox("sync", shape) {
                     Row(verticalAlignment = Alignment.Top) {

@@ -1169,6 +1169,16 @@ fun SkipiiApp() {
                     onDismiss = { player.castTarget = null },
                 )
             }
+            if (PeopleUi.openSignInTv) {
+                PhoneSignInTvSheet(
+                    onOpenSignIn = {
+                        PeopleUi.openSignInTv = false
+                        signIn()
+                    },
+                    onMessage = { player.actionMessage = it },
+                    onDismiss = { PeopleUi.openSignInTv = false },
+                )
+            }
         }
         // Confirmations ("Added to queue") when the full player isn't showing its own.
         if (!tv && !showPlayer) {

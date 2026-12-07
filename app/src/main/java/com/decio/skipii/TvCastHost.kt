@@ -12,7 +12,10 @@ import android.provider.Settings
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
@@ -35,6 +38,7 @@ object TvCastHost {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lifecycleLock = Any()
     private val pairing = CastPairingManager()
+    private val signInKeys = TvSignInKeyStore()
 
     private var appContext: Context? = null
     private var store: SecureStore? = null
@@ -59,8 +63,28 @@ object TvCastHost {
     var isListening: Boolean by mutableStateOf(false)
         private set
 
+    var listeningPort: Int by mutableStateOf(0)
+        private set
+
+    var lanHostIp: String? by mutableStateOf(null)
+        private set
+
     /** True while the TV pairing modal should be shown (either opened by the user or triggered by a phone). */
     var pairingDialogOpen: Boolean by mutableStateOf(false)
+        private set
+
+    /** True while the full-screen TV "Sign in with your phone" dialog is visible. */
+    var signInDialogOpen: Boolean by mutableStateOf(false)
+        private set
+
+    /** True after the phone pairs while [signInDialogOpen] is open and is encrypting/pushing the session. */
+    var signInAwaitingSession: Boolean by mutableStateOf(false)
+        private set
+
+    /** Monotonically numbered sign-in completion event consumed by TvCinematicShell to refresh feeds & player. */
+    data class SignInSuccessEvent(val seq: Long, val accountName: String)
+
+    var signInSuccessEvent: SignInSuccessEvent? by mutableStateOf(null)
         private set
 
     var activeChallenge: PairingChallenge? by mutableStateOf(null)
@@ -79,6 +103,7 @@ object TvCastHost {
     var notice: String? by mutableStateOf(null)
 
     private var commandSeq = 0L
+    private var signInSeq = 0L
 
     fun init(context: Context) {
         val app = context.applicationContext
@@ -118,8 +143,13 @@ object TvCastHost {
 
             acquireMulticastLock(app)
             registerNsd(app, port)
+            val lanIp = resolveLanIpv4()
             AppLog.i(TAG, "TV cast listener started on port $port as \"$tvName\"")
-            mainHandler.post { isListening = true }
+            mainHandler.post {
+                isListening = true
+                listeningPort = port
+                lanHostIp = lanIp
+            }
         }
     }
 
@@ -135,11 +165,16 @@ object TvCastHost {
             workerPool?.shutdownNow()
             workerPool = null
             pairing.cancelChallenge()
+            signInKeys.destroy()
             AppLog.i(TAG, "TV cast listener stopped")
             mainHandler.post {
                 isListening = false
+                listeningPort = 0
+                lanHostIp = null
                 activeChallenge = null
                 pairingDialogOpen = false
+                signInDialogOpen = false
+                signInAwaitingSession = false
             }
         }
     }
@@ -149,6 +184,8 @@ object TvCastHost {
         val challenge = pairing.startChallenge(requesterName = null, forceNew = forceNew)
         mainHandler.post {
             activeChallenge = challenge
+            signInDialogOpen = false
+            signInAwaitingSession = false
             pairingDialogOpen = true
         }
     }
@@ -161,9 +198,45 @@ object TvCastHost {
         }
     }
 
+    /** Opens the full-screen TV "Sign in with your phone" dialog with a fresh 4-digit code and backup QR info. */
+    fun openPhoneSignInDialog(context: Context? = appContext) {
+        if (context != null && !isListening) start(context)
+        signInKeys.destroy()
+        val challenge = pairing.startChallenge(requesterName = null, forceNew = true)
+        val lanIp = resolveLanIpv4()
+        val port = serverSocket?.localPort ?: listeningPort
+        mainHandler.post {
+            if (lanIp != null) lanHostIp = lanIp
+            if (port > 0) listeningPort = port
+            activeChallenge = challenge
+            pairingDialogOpen = false
+            signInAwaitingSession = false
+            signInDialogOpen = true
+        }
+    }
+
+    fun closePhoneSignInDialog() {
+        pairing.cancelChallenge()
+        signInKeys.destroy()
+        mainHandler.post {
+            activeChallenge = null
+            signInDialogOpen = false
+            signInAwaitingSession = false
+        }
+    }
+
+    fun consumeSignInSuccess(seq: Long) {
+        if (signInSuccessEvent?.seq == seq) signInSuccessEvent = null
+    }
+
     fun refreshPairingCode() {
         val challenge = pairing.startChallenge(requesterName = activeChallenge?.requesterName, forceNew = true)
-        mainHandler.post { activeChallenge = challenge }
+        val lanIp = resolveLanIpv4()
+        mainHandler.post {
+            if (lanIp != null) lanHostIp = lanIp
+            activeChallenge = challenge
+            signInAwaitingSession = false
+        }
     }
 
     fun unpairAll() {
@@ -257,7 +330,9 @@ object TvCastHost {
                     }
                     mainHandler.post {
                         activeChallenge = challenge
-                        pairingDialogOpen = true
+                        if (!signInDialogOpen) {
+                            pairingDialogOpen = true
+                        }
                     }
                     CastHttpCodec.writeJsonResponse(
                         out,
@@ -283,7 +358,12 @@ object TvCastHost {
                                 pairedClients = snapshot
                                 activeChallenge = null
                                 pairingDialogOpen = false
-                                notice = str(R.string.tv_cast_paired_toast, result.client.name)
+                                if (signInDialogOpen) {
+                                    // Keep the phone sign-in dialog open while the phone completes /signin/start + /signin/push.
+                                    signInAwaitingSession = true
+                                } else {
+                                    notice = str(R.string.tv_cast_paired_toast, result.client.name)
+                                }
                             }
                             CastHttpCodec.writeJsonResponse(
                                 out,
@@ -358,6 +438,38 @@ object TvCastHost {
                         "OK",
                         JSONObject().put("ok", true).put("status", buildLiveStatus().toJson()),
                     )
+                }
+
+                req.method == "POST" && req.path == "/signin/start" -> {
+                    val resp = TvSignInRouter.handleStart(req, pairing, signInKeys)
+                    CastHttpCodec.writeJsonResponse(out, resp.statusCode, resp.statusText, resp.body)
+                }
+
+                req.method == "POST" && req.path == "/signin/push" -> {
+                    // LAN-only already enforced in acceptLoop via CastLanGuard; re-check explicitly for defense in depth.
+                    if (!CastLanGuard.isLanAddress(client.inetAddress)) {
+                        CastHttpCodec.writeJsonResponse(out, 403, "Forbidden", JSONObject().put("error", "lan_only"))
+                        return
+                    }
+                    val resp = TvSignInRouter.handlePush(req, pairing, signInKeys) { plaintext ->
+                        runCatching {
+                            val imported = runBlocking { Account.importSession(plaintext) }
+                            imported.name
+                        }
+                    }
+                    if (resp.statusCode == 200) {
+                        val accountName = resp.body.optString("name", "").ifBlank { str(R.string.app_account_fallback_name) }
+                        pairing.cancelChallenge()
+                        signInKeys.destroy()
+                        mainHandler.post {
+                            activeChallenge = null
+                            signInDialogOpen = false
+                            signInAwaitingSession = false
+                            signInSeq++
+                            signInSuccessEvent = SignInSuccessEvent(signInSeq, accountName)
+                        }
+                    }
+                    CastHttpCodec.writeJsonResponse(out, resp.statusCode, resp.statusText, resp.body)
                 }
 
                 else -> {
@@ -467,6 +579,25 @@ object TvCastHost {
         val raw = globalName?.takeIf { it.isNotBlank() } ?: Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android TV"
         return CastProtocol.sanitizeName(raw, "Android TV")
     }
+
+    /** Picks an active LAN IPv4 address for the backup QR code (preferring non-loopback site-local addresses). */
+    private fun resolveLanIpv4(): String? = runCatching {
+        val candidates = mutableListOf<String>()
+        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
+        while (interfaces.hasMoreElements()) {
+            val nif = interfaces.nextElement()
+            if (!nif.isUp || nif.isLoopback) continue
+            val addrs = nif.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr is Inet4Address && !addr.isLoopbackAddress && CastLanGuard.isLanAddress(addr)) {
+                    addr.hostAddress?.let { candidates.add(it) }
+                }
+            }
+        }
+        candidates.firstOrNull { it.startsWith("192.168.") || it.startsWith("10.") || it.startsWith("172.") }
+            ?: candidates.firstOrNull()
+    }.getOrNull()
 
     private fun parseJsonOrEmpty(raw: String): JSONObject = parseJsonOrNull(raw) ?: JSONObject()
 

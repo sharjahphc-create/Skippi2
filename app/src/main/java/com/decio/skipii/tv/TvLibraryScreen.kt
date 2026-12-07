@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.WatchLater
 import androidx.compose.material3.Icon
@@ -66,6 +67,7 @@ fun TvLibraryScreen(
     onOpenHistory: () -> Unit,
     onOpenDownloads: () -> Unit,
     onSignIn: () -> Unit,
+    onSignInWithPhone: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val signedIn = Account.signedIn
@@ -198,12 +200,25 @@ fun TvLibraryScreen(
                             lineHeight = 21.sp,
                         )
                     }
-                    CinematicPrimaryButton(
-                        text = stringResource(R.string.ui_sign_in_with_google),
-                        icon = Icons.Rounded.AccountCircle,
-                        accent = true,
-                        onClick = onSignIn,
-                    )
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalAlignment = Alignment.End,
+                    ) {
+                        CinematicPrimaryButton(
+                            text = stringResource(R.string.tv_signin_with_phone),
+                            icon = Icons.Rounded.Smartphone,
+                            accent = true,
+                            onClick = onSignInWithPhone,
+                            modifier = Modifier.focusProperties { left = focusCoordinator.sidebarFocus },
+                        )
+                        CinematicPrimaryButton(
+                            text = stringResource(R.string.ui_sign_in_with_google),
+                            icon = Icons.Rounded.AccountCircle,
+                            accent = false,
+                            onClick = onSignIn,
+                            modifier = Modifier.focusProperties { left = focusCoordinator.sidebarFocus },
+                        )
+                    }
                 }
             }
         } else {

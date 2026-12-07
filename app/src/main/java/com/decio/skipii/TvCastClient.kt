@@ -386,6 +386,113 @@ object TvCastClient {
         return sendCommand(CastCommand.Search(clean))
     }
 
+    sealed interface SignInPushResult {
+        data class Success(val tvName: String, val accountName: String) : SignInPushResult
+        data class Error(val message: String) : SignInPushResult
+    }
+
+    /**
+     * Completes 4-digit pairing with [tv] using [code] and immediately transfers [sessionJson]
+     * encrypted with an ephemeral ECDH P-256 + HKDF-SHA256 + AES-256-GCM key.
+     * Used by both manual 4-digit code entry and scanned QR codes. Never logs cookies, tokens, or keys.
+     */
+    suspend fun confirmPairingAndPushSignIn(
+        tv: DiscoveredTv,
+        code: String,
+        sessionJson: String,
+    ): SignInPushResult {
+        if (!hasLanConnection()) {
+            hasLan = false
+            val msg = str(R.string.cast_no_lan_body)
+            errorMessage = msg
+            return SignInPushResult.Error(msg)
+        }
+        val paired = confirmPairing(tv, code)
+        if (!paired) {
+            return SignInPushResult.Error(errorMessage ?: str(R.string.cast_pair_wrong_code))
+        }
+        val targetTv = connectedTv ?: tv
+        return pushSignInToTv(targetTv, sessionJson)
+    }
+
+    /**
+     * Calls `POST /signin/start` on a paired [tv], encrypts [sessionJson] with the TV's ephemeral
+     * P-256 public key via ECDH + HKDF-SHA256 + AES-256-GCM, and sends it to `POST /signin/push`.
+     */
+    suspend fun pushSignInToTv(tv: DiscoveredTv, sessionJson: String): SignInPushResult {
+        val token = savedTokens[tv.id]
+        if (token == null) {
+            val msg = str(R.string.cast_unauthorized, tv.name)
+            errorMessage = msg
+            return SignInPushResult.Error(msg)
+        }
+        busy = true
+        errorMessage = null
+        return try {
+            val startRes = postJson(tv, "/signin/start", JSONObject(), token)
+            val tvPublicKey = when (startRes) {
+                is ApiResult.Ok -> startRes.json.optString("tvPublicKey", "").trim()
+                is ApiResult.HttpError -> {
+                    if (startRes.code == 401) handleUnauthorized(tv)
+                    val msg = if (startRes.code == 401) {
+                        str(R.string.cast_unauthorized, tv.name)
+                    } else {
+                        str(R.string.tv_signin_push_failed)
+                    }
+                    errorMessage = msg
+                    return SignInPushResult.Error(msg)
+                }
+                is ApiResult.NetworkError -> {
+                    val msg = str(R.string.cast_tv_unreachable, tv.name)
+                    errorMessage = msg
+                    return SignInPushResult.Error(msg)
+                }
+            }
+            if (tvPublicKey.isEmpty()) {
+                val msg = str(R.string.tv_signin_push_failed)
+                errorMessage = msg
+                return SignInPushResult.Error(msg)
+            }
+
+            val encrypted = withContext(Dispatchers.Default) {
+                runCatching { TvSignInCrypto.encryptForTv(tvPublicKey, sessionJson) }.getOrNull()
+            } ?: run {
+                val msg = str(R.string.tv_signin_push_failed)
+                errorMessage = msg
+                return SignInPushResult.Error(msg)
+            }
+
+            when (val pushRes = postJson(tv, "/signin/push", encrypted.toJson(), token, readTimeoutMs = 10_000L)) {
+                is ApiResult.Ok -> {
+                    val name = pushRes.json.optString("name", "").ifBlank {
+                        Account.profile?.name ?: str(R.string.app_account_fallback_name)
+                    }
+                    SignInPushResult.Success(tv.name, name)
+                }
+                is ApiResult.HttpError -> {
+                    val msg = when (pushRes.code) {
+                        401 -> {
+                            handleUnauthorized(tv)
+                            str(R.string.cast_unauthorized, tv.name)
+                        }
+                        410 -> str(R.string.cast_pair_expired)
+                        429 -> str(R.string.cast_pair_locked)
+                        else -> str(R.string.tv_signin_push_failed)
+                    }
+                    errorMessage = msg
+                    SignInPushResult.Error(msg)
+                }
+                is ApiResult.NetworkError -> {
+                    val msg = str(R.string.cast_tv_unreachable, tv.name)
+                    errorMessage = msg
+                    SignInPushResult.Error(msg)
+                }
+            }
+        } finally {
+            busy = false
+        }
+    }
+
     private suspend fun sendCommand(command: CastCommand): Boolean {
         val tv = connectedTv ?: return false
         val token = savedTokens[tv.id]
@@ -438,18 +545,29 @@ object TvCastClient {
         executeJson(builder.build())
     }
 
-    private suspend fun postJson(tv: DiscoveredTv, path: String, payload: JSONObject, token: String?): ApiResult = withContext(Dispatchers.IO) {
+    private suspend fun postJson(
+        tv: DiscoveredTv,
+        path: String,
+        payload: JSONObject,
+        token: String?,
+        readTimeoutMs: Long? = null,
+    ): ApiResult = withContext(Dispatchers.IO) {
         val url = buildLanUrl(tv, path) ?: return@withContext ApiResult.NetworkError
         val builder = Request.Builder()
             .url(url)
             .post(payload.toString().toRequestBody(JSON_MEDIA))
         if (token != null) builder.header("Authorization", "Bearer $token")
-        executeJson(builder.build())
+        executeJson(builder.build(), readTimeoutMs)
     }
 
-    private fun executeJson(request: Request): ApiResult {
+    private fun executeJson(request: Request, readTimeoutMs: Long? = null): ApiResult {
+        val client = if (readTimeoutMs != null) {
+            http.newBuilder().readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS).build()
+        } else {
+            http
+        }
         return try {
-            http.newCall(request).execute().use { resp ->
+            client.newCall(request).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 val json = runCatching { JSONObject(raw) }.getOrNull()
                 if (resp.isSuccessful && json != null) {

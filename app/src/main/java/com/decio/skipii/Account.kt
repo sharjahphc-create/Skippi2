@@ -219,6 +219,104 @@ object Account {
     }
 
     /**
+     * Serializes the active person's YouTube session for encrypted Phone-to-TV transfer.
+     * Returns null when signed out, in Guest mode, or missing required cookies. Never log the return value.
+     */
+    fun exportSession(): String? {
+        if (People.isGuest) return null
+        val j = jar
+        val p = profile ?: return null
+        val cookieHeader = j.cookieHeader()
+        if (!looksSignedIn(cookieHeader)) return null
+        return JSONObject().apply {
+            put("cookieHeader", cookieHeader)
+            put("clientVersion", j.clientVersion)
+            j.visitorData?.let { put("visitorData", it) }
+            j.pageId?.let { put("pageId", it) }
+            put("authUser", j.authUser)
+            put("name", p.name)
+            p.handle?.let { put("handle", it) }
+            p.avatar?.let { put("avatar", it) }
+            googleAccount?.let { put("googleAccount", it) }
+        }.toString()
+    }
+
+    /**
+     * Imports an encrypted Phone-to-TV session payload into the active person's [AccountJar]
+     * (`People.activeId`) and performs the same profile/state follow-up as [completeSignIn].
+     * Never logs cookies, tokens, or account secrets.
+     */
+    suspend fun importSession(json: String): Profile = withContext(Dispatchers.IO) {
+        check(!People.isGuest) { "Guest cannot sign in" }
+        val obj = runCatching { JSONObject(json) }.getOrNull()
+            ?: throw IllegalArgumentException("Malformed session payload")
+        val cookieHeader = obj.optString("cookieHeader", "")
+        if (!looksSignedIn(cookieHeader)) {
+            throw IllegalArgumentException("Incomplete session cookies")
+        }
+        val importedClientVersion = obj.optString("clientVersion", "").ifBlank { null }
+        val importedVisitor = obj.optString("visitorData", "").ifBlank { null }
+        val importedPageId = obj.optString("pageId", "").ifBlank { null }
+        val importedAuthUser = obj.optInt("authUser", 0).coerceAtLeast(0)
+        val importedName = obj.optString("name", "").ifBlank { null }
+        val importedHandle = obj.optString("handle", "").ifBlank { null }
+        val importedAvatar = obj.optString("avatar", "").ifBlank { null }
+        val importedGoogle = obj.optString("googleAccount", "").ifBlank { null }
+
+        val j = jar
+        j.replace(cookieHeader)
+        j.useIdentity(importedPageId, importedAuthUser)
+        j.restoreClientConfig(importedClientVersion, importedVisitor)
+        if (importedClientVersion == null) {
+            j.refreshClientConfig()
+        }
+
+        val fallbackName = str(R.string.app_account_fallback_name)
+        var p = if (importedName != null) {
+            Profile(importedName, importedHandle, importedAvatar)
+        } else {
+            null
+        }
+        var google = importedGoogle
+
+        if (p == null) {
+            val channels = runCatching { InnerTube.accountChannels(j) }.getOrDefault(emptyList())
+            if (importedPageId == null) {
+                channels.firstOrNull { it.selected }?.let { j.useIdentity(it.pageId, it.authUser) }
+            }
+            val menu = runCatching { InnerTube.post("account/account_menu", JSONObject(), jar = j) }.getOrNull()
+            var found: Profile? = null
+            menu?.walk { key, renderer ->
+                if (key == "activeAccountHeaderRenderer" && found == null) {
+                    found = Profile(
+                        name = renderer.text("accountName") ?: fallbackName,
+                        handle = renderer.text("channelHandle"),
+                        avatar = renderer.optJSONObject("accountPhoto")?.thumbnails()?.lastOrNull(),
+                    )
+                }
+            }
+            p = found ?: Profile(fallbackName, importedHandle, importedAvatar)
+            if (google == null) google = channels.firstNotNullOfOrNull { it.googleAccount }
+        }
+
+        j.store?.apply {
+            put(KEY_NAME, p.name)
+            put(KEY_HANDLE, p.handle)
+            put(KEY_AVATAR, p.avatar)
+            put(KEY_GOOGLE, google)
+        }
+        AppLog.i("Skipii", "account: imported session via phone sign-in")
+        withContext(Dispatchers.Main) {
+            if (jar === j) {
+                profile = p
+                googleAccount = google
+                People.noteAccount(p)
+            }
+        }
+        p
+    }
+
+    /**
      * The active person acts as [channel] from now on (a brand channel of their Google account, or its own): every
      * request carries it. Their bells and the Subscriptions row were the other channel's, so they go; the caller
      * rebuilds the window ([People.reopen]) so no feed of the other channel stays on screen.
@@ -317,6 +415,15 @@ class AccountJar internal constructor(internal val store: SecureStore?) {
         this.authUser = authUser
         store?.put(Account.KEY_PAGE_ID, pageId)
         store?.put(Account.KEY_AUTH_USER, authUser.toString())
+    }
+
+    internal fun restoreClientConfig(clientVersion: String?, visitorData: String?) {
+        if (!clientVersion.isNullOrBlank()) {
+            this.clientVersion = clientVersion
+            store?.put(Account.KEY_CLIENT_VERSION, clientVersion)
+        }
+        this.visitorData = visitorData?.ifBlank { null }
+        store?.put(Account.KEY_VISITOR, this.visitorData)
     }
 
     /** The headers that say which account and channel a signed-in request is for (youtube.com sends the same). */

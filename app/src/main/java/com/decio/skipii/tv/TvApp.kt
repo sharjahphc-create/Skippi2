@@ -45,6 +45,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -87,6 +88,7 @@ fun TvCinematicShell(
     onOpenDownloads: (Boolean) -> Unit,
     onOptions: (VideoItem, PlaylistRef?) -> Unit,
 ) {
+    val context = LocalContext.current
     val reduced = rememberReducedMotion()
     var destination by rememberSaveable { mutableStateOf(TvDestination.Home) }
     var shortsReturnTo by rememberSaveable { mutableStateOf(TvDestination.Home) }
@@ -153,6 +155,15 @@ fun TvCinematicShell(
         val msg = TvCastHost.notice ?: return@LaunchedEffect
         TvCastHost.notice = null
         player.actionMessage = msg
+    }
+
+    // Complete phone-to-TV sign-in: refresh feeds/library, player account state, and confirm signed-in name.
+    LaunchedEffect(TvCastHost.signInSuccessEvent?.seq) {
+        val event = TvCastHost.signInSuccessEvent ?: return@LaunchedEffect
+        TvCastHost.consumeSignInSuccess(event.seq)
+        lib.reset()
+        player.refreshAccountState()
+        player.actionMessage = str(R.string.tv_signin_signed_in_as, event.accountName)
     }
 
     // Dispatch authenticated remote commands received from a paired phone.
@@ -302,6 +313,7 @@ fun TvCinematicShell(
                         onVideoClick = ::openDetails,
                         onChannelClick = onOpenChannel,
                         onSignIn = onSignInRequest,
+                        onSignInWithPhone = { TvCastHost.openPhoneSignInDialog(context) },
                     )
                     TvDestination.Shorts -> TvShortsWrapper(
                         shorts = shorts,
@@ -319,6 +331,7 @@ fun TvCinematicShell(
                         onOpenHistory = { onOpenHistory(true) },
                         onOpenDownloads = { onOpenDownloads(true) },
                         onSignIn = onSignInRequest,
+                        onSignInWithPhone = { TvCastHost.openPhoneSignInDialog(context) },
                     )
                     TvDestination.Settings -> Box(
                         Modifier
@@ -520,6 +533,20 @@ fun TvCinematicShell(
                 onUnpairAll = { TvCastHost.unpairAll() },
                 onDismiss = { TvCastHost.closePairingDialog() },
                 modifier = Modifier.zIndex(55f),
+            )
+        }
+
+        // Full-screen "Sign in with your phone" Dialog Overlay (4-digit code + backup QR, D-pad trapped)
+        if (TvCastHost.signInDialogOpen) {
+            TvPhoneSignInDialog(
+                tvId = TvCastHost.tvId,
+                lanIp = TvCastHost.lanHostIp,
+                port = TvCastHost.listeningPort,
+                challenge = TvCastHost.activeChallenge,
+                awaitingSession = TvCastHost.signInAwaitingSession,
+                onNewCode = { TvCastHost.refreshPairingCode() },
+                onCancel = { TvCastHost.closePhoneSignInDialog() },
+                modifier = Modifier.zIndex(56f),
             )
         }
 

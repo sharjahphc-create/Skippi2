@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -51,6 +52,7 @@ fun TvSubscriptionsScreen(
     onVideoClick: (VideoItem) -> Unit,
     onChannelClick: (String) -> Unit,
     onSignIn: () -> Unit,
+    onSignInWithPhone: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val signedIn = Account.signedIn
@@ -69,6 +71,7 @@ fun TvSubscriptionsScreen(
             body = stringResource(R.string.ui_subscriptions_signed_out_body),
             focusCoordinator = focusCoordinator,
             onSignIn = onSignIn,
+            onSignInWithPhone = onSignInWithPhone,
             modifier = modifier,
         )
         return
@@ -203,6 +206,7 @@ internal fun TvSignedOutPrompt(
     body: String,
     focusCoordinator: TvFocusCoordinator,
     onSignIn: () -> Unit,
+    onSignInWithPhone: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -213,7 +217,7 @@ internal fun TvSignedOutPrompt(
         contentAlignment = Alignment.CenterStart,
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth(0.65f),
+            modifier = Modifier.fillMaxWidth(0.72f),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
@@ -230,14 +234,22 @@ internal fun TvSignedOutPrompt(
                 lineHeight = 24.sp,
             )
             Spacer(Modifier.height(6.dp))
-            CinematicPrimaryButton(
-                text = stringResource(R.string.ui_sign_in_with_google),
-                icon = Icons.Rounded.AccountCircle,
-                accent = true,
-                onClick = onSignIn,
-                focusRequester = focusCoordinator.contentFocus,
-                modifier = Modifier.focusProperties { left = focusCoordinator.sidebarFocus },
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                CinematicPrimaryButton(
+                    text = stringResource(R.string.tv_signin_with_phone),
+                    icon = Icons.Rounded.Smartphone,
+                    accent = true,
+                    onClick = onSignInWithPhone,
+                    focusRequester = focusCoordinator.contentFocus,
+                    modifier = Modifier.focusProperties { left = focusCoordinator.sidebarFocus },
+                )
+                CinematicPrimaryButton(
+                    text = stringResource(R.string.ui_sign_in_with_google),
+                    icon = Icons.Rounded.AccountCircle,
+                    accent = false,
+                    onClick = onSignIn,
+                )
+            }
         }
     }
 }

@@ -19,7 +19,8 @@ import java.util.Locale
 object CastProtocol {
     const val SERVICE_TYPE = "_skipii._tcp."
     const val PROTOCOL_VERSION = 1
-    const val MAX_REQUEST_BYTES = 8 * 1024
+    // 64 KB cap allows encrypted YouTube session cookies in POST /signin/push while staying bounded against DoS.
+    const val MAX_REQUEST_BYTES = 64 * 1024
     const val MAX_HEADER_LINE_BYTES = 1024
     const val MAX_HEADERS = 32
     const val MAX_SEARCH_QUERY_LEN = 200
