@@ -19,24 +19,15 @@ android {
         versionName = "0.6.22"
     }
 
-    signingConfigs {
-        create("debugConfig") {
-            storeFile = file("${rootDir}/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
-        }
-    }
-
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("debugConfig")
+            // Use Android Gradle Plugin's automatically generated debug signing key.
         }
         release {
             // Judge speed and smoothness on this build type, never on debug.
             isMinifyEnabled = true
             isShrinkResources = true
-            // Sideloaded personal build: the debug key is fine until there's a reason
+            // Sideloaded personal build: the generated debug key is fine until there's a reason
             // to distribute it.
             signingConfig = signingConfigs.getByName("debug")
             // ML Kit's translator (captions) is the app's only native code, ~16 MB per CPU type: phones only
