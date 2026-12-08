@@ -544,6 +544,8 @@ fun TvCinematicShell(
                 port = TvCastHost.listeningPort,
                 challenge = TvCastHost.activeChallenge,
                 awaitingSession = TvCastHost.signInAwaitingSession,
+                keyFingerprint = TvCastHost.signInKeyFingerprint,
+                tvName = TvCastHost.tvName,
                 onNewCode = { TvCastHost.refreshPairingCode() },
                 onCancel = { TvCastHost.closePhoneSignInDialog() },
                 modifier = Modifier.zIndex(56f),

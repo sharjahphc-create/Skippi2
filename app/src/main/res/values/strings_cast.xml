@@ -83,6 +83,11 @@
     <string name="phone_signin_tv_send_button">Sign in TV</string>
     <string name="phone_signin_tv_sending">Signing in %1$s…</string>
     <string name="phone_signin_tv_success">Signed in %1$s as %2$s</string>
+    <string name="tv_signin_not_open">Open “Sign in with your phone” on %1$s first, then try again.</string>
+    <string name="tv_signin_key_mismatch">This TV’s security code doesn’t match the code you scanned. Nothing was sent. Scan again from the TV’s screen.</string>
+    <string name="phone_signin_tv_confirm_title">Sign in this TV?</string>
+    <string name="phone_signin_tv_confirm_body">“%1$s” (%2$s) will be signed in to your Skipii account. Only continue if you are looking at this TV’s sign-in screen right now.</string>
+    <string name="phone_signin_tv_confirm_yes">Sign in TV</string>
     <string name="phone_signin_tv_qr_invalid">That QR code isn\'t a valid Skipii TV sign-in code.</string>
     <string name="phone_signin_tv_qr_unavailable">QR scanner isn\'t available on this phone. Select your TV from the list instead.</string>
     <string name="phone_signin_tv_search_words">TV Google TV Android TV QR code pair sign in phone</string>

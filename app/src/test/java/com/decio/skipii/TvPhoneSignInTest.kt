@@ -58,6 +58,7 @@ class TvPhoneSignInTest {
         var now = 1_000_000L
         val pairing = CastPairingManager(clock = { now })
         val keyStore = TvSignInKeyStore(clock = { now })
+        keyStore.openWindow() // the TV's sign-in screen is open
         val token = pairPhone(pairing)
 
         val startResp = TvSignInRouter.handleStart(
@@ -92,6 +93,7 @@ class TvPhoneSignInTest {
         val now = 2_000_000L
         val pairing = CastPairingManager(clock = { now })
         val keyStore = TvSignInKeyStore(clock = { now })
+        keyStore.openWindow() // the TV's sign-in screen is open
         val token = pairPhone(pairing)
 
         val startResp = TvSignInRouter.handleStart(
@@ -132,6 +134,7 @@ class TvPhoneSignInTest {
         val now = 3_000_000L
         val pairing = CastPairingManager(clock = { now })
         val keyStore = TvSignInKeyStore(clock = { now })
+        keyStore.openWindow() // the TV's sign-in screen is open
         val validToken = pairPhone(pairing)
 
         // Missing bearer on /signin/start -> 401
@@ -181,6 +184,7 @@ class TvPhoneSignInTest {
         val now = 4_000_000L
         val pairing = CastPairingManager(clock = { now })
         val keyStore = TvSignInKeyStore(clock = { now })
+        keyStore.openWindow() // the TV's sign-in screen is open
         val token = pairPhone(pairing)
 
         val dummyPayload = EncryptedSignInPayload("AAAA", "BBBB", "CCCC").toJson().toString()
@@ -202,20 +206,52 @@ class TvPhoneSignInTest {
         assertEquals("rate_limited", limited.body.getString("error"))
     }
 
+    private val fp = "AbCdEfGhIjKlMnOp" // 16 characters, like a real fingerprint
+
+    private fun qrJson(host: String = "192.168.1.42", port: Int = 48123, v: Int = 2, code: String = "1234", kf: String? = fp, n: String? = null): String =
+        JSONObject().put("v", v).put("host", host).put("port", port).put("tvId", "tv-1").put("code", code)
+            .apply { if (kf != null) put("kf", kf); if (n != null) put("n", n) }.toString()
+
     @Test
     fun qrPayload_roundTripAndLanValidation() {
-        val payload = TvSignInQrPayload(v = 1, host = "192.168.1.42", port = 48123, tvId = "tv-abc-123", code = "0492")
-        val parsed = TvSignInQrPayload.parse(payload.toJsonString())
-        assertEquals(payload, parsed)
+        val payload = TvSignInQrPayload(host = "192.168.1.42", port = 48123, tvId = "tv-abc-123", code = "0492", keyFingerprint = fp, tvName = "Living Room")
+        assertEquals(payload, TvSignInQrPayload.parse(payload.toJsonString()))
+        assertNotNull(TvSignInQrPayload.parse(qrJson()))
 
-        // Public IP rejected
-        assertNull(TvSignInQrPayload.parse("""{"v":1,"host":"8.8.8.8","port":48123,"tvId":"tv-1","code":"1234"}"""))
-        // Hostname rejected (no DNS SSRF)
-        assertNull(TvSignInQrPayload.parse("""{"v":1,"host":"evil.example.com","port":48123,"tvId":"tv-1","code":"1234"}"""))
-        // Wrong version rejected
-        assertNull(TvSignInQrPayload.parse("""{"v":2,"host":"192.168.1.42","port":48123,"tvId":"tv-1","code":"1234"}"""))
-        // Non-4-digit code rejected
-        assertNull(TvSignInQrPayload.parse("""{"v":1,"host":"192.168.1.42","port":48123,"tvId":"tv-1","code":"12ab"}"""))
+        assertNull("public IP", TvSignInQrPayload.parse(qrJson(host = "8.8.8.8")))
+        assertNull("hostname (no DNS)", TvSignInQrPayload.parse(qrJson(host = "evil.example.com")))
+        assertNull("old version", TvSignInQrPayload.parse(qrJson(v = 1)))
+        assertNull("non-digit code", TvSignInQrPayload.parse(qrJson(code = "12ab")))
+        assertNull("port below 1024", TvSignInQrPayload.parse(qrJson(port = 80)))
+        assertNull("port too high", TvSignInQrPayload.parse(qrJson(port = 70_000)))
+    }
+
+    @Test
+    fun qrPayload_neverPointsAtThePhoneItselfOrAnUnassignedAddress() {
+        assertNull("loopback", TvSignInQrPayload.parse(qrJson(host = "127.0.0.1")))
+        assertNull("loopback range", TvSignInQrPayload.parse(qrJson(host = "127.1.2.3")))
+        assertNull("unspecified", TvSignInQrPayload.parse(qrJson(host = "0.0.0.0")))
+        assertNull("link-local", TvSignInQrPayload.parse(qrJson(host = "169.254.1.5")))
+        assertNull("IPv6 loopback", TvSignInQrPayload.parse(qrJson(host = "::1")))
+        for (host in listOf("10.0.0.5", "172.16.4.9", "192.168.0.2")) assertNotNull(host, TvSignInQrPayload.parse(qrJson(host = host)))
+    }
+
+    @Test
+    fun qrPayload_requiresAWellFormedKeyFingerprint() {
+        assertNull("missing", TvSignInQrPayload.parse(qrJson(kf = null)))
+        assertNull("too short", TvSignInQrPayload.parse(qrJson(kf = "abc")))
+        assertNull("bad characters", TvSignInQrPayload.parse(qrJson(kf = "AbCdEfGh IjKlMnO")))
+        assertNull("too long", TvSignInQrPayload.parse(qrJson(kf = fp + "A")))
+    }
+
+    @Test
+    fun qrPayload_tvNameIsCleanedAndShortened() {
+        val parsed = TvSignInQrPayload.parse(qrJson(n = "Den\u0007 TV " + "x".repeat(60)))
+        assertNotNull(parsed)
+        assertTrue(parsed!!.tvName.length <= TvSignInQrPayload.MAX_NAME_CHARS)
+        assertTrue(parsed.tvName.startsWith("Den TV"))
+        assertEquals("", TvSignInQrPayload.parse(qrJson())!!.tvName)
+        assertNull(TvSignInQrPayload.parse("x".repeat(700)))
     }
 
     @Test
@@ -233,10 +269,124 @@ class TvPhoneSignInTest {
         assertEquals(bigSession, TvSignInCrypto.decryptFromPhone(tvKeyPair.private, parsedPayload!!))
     }
 
+    // ---- the TV's sign-in screen decides whether a sign-in is allowed at all ----
+
+    private fun auth(token: String) = mapOf("authorization" to "Bearer $token")
+
+    @Test
+    fun pairedPhone_cannotSignInTheTv_whenNoSignInScreenIsOpen() {
+        val now = 5_000_000L
+        val pairing = CastPairingManager(clock = { now })
+        val keyStore = TvSignInKeyStore(clock = { now }) // the TV user never opened "Sign in with your phone"
+        val token = pairPhone(pairing)
+
+        val start = TvSignInRouter.handleStart(CastHttpRequest("POST", "/signin/start", auth(token), "{}"), pairing, keyStore)
+        assertEquals(403, start.statusCode)
+        assertEquals("signin_not_open", start.body.getString("error"))
+
+        // Even with a public key obtained some other way, the push is refused and nothing is imported.
+        val someTvKey = TvSignInCrypto.encodePublicKey(TvSignInCrypto.generateKeyPair().public)
+        val encrypted = TvSignInCrypto.encryptForTv(someTvKey, sampleSessionJson())
+        var imported = false
+        val push = TvSignInRouter.handlePush(
+            CastHttpRequest("POST", "/signin/push", auth(token), encrypted.toJson().toString()), pairing, keyStore,
+        ) { imported = true; Result.success("Intruder") }
+        assertEquals(403, push.statusCode)
+        assertEquals("signin_not_open", push.body.getString("error"))
+        assertEquals(false, imported)
+    }
+
+    @Test
+    fun closingTheSignInScreen_stopsAnInProgressSignIn() {
+        val now = 5_100_000L
+        val pairing = CastPairingManager(clock = { now })
+        val keyStore = TvSignInKeyStore(clock = { now })
+        keyStore.openWindow()
+        val token = pairPhone(pairing)
+        val start = TvSignInRouter.handleStart(CastHttpRequest("POST", "/signin/start", auth(token), "{}"), pairing, keyStore)
+        assertEquals(200, start.statusCode)
+        val encrypted = TvSignInCrypto.encryptForTv(start.body.getString("tvPublicKey"), sampleSessionJson())
+
+        keyStore.closeWindow() // the TV user pressed Back
+
+        var imported = false
+        val push = TvSignInRouter.handlePush(
+            CastHttpRequest("POST", "/signin/push", auth(token), encrypted.toJson().toString()), pairing, keyStore,
+        ) { imported = true; Result.success("x") }
+        assertEquals(403, push.statusCode)
+        assertEquals(false, imported)
+    }
+
+    @Test
+    fun keyFingerprintInTheQrMatchesTheKeyTheTvHandsOut() {
+        val now = 5_200_000L
+        val pairing = CastPairingManager(clock = { now })
+        val keyStore = TvSignInKeyStore(clock = { now })
+        val shownOnTv = keyStore.openWindow()
+        assertEquals(16, shownOnTv.length)
+        val token = pairPhone(pairing)
+
+        val start = TvSignInRouter.handleStart(CastHttpRequest("POST", "/signin/start", auth(token), "{}"), pairing, keyStore)
+        val fromNetwork = start.body.getString("tvPublicKey")
+        assertTrue(TvSignInCrypto.fingerprintMatches(shownOnTv, TvSignInCrypto.publicKeyFingerprint(fromNetwork)))
+
+        // Asking again gives the same key (it was made when the screen opened, not per request).
+        val again = TvSignInRouter.handleStart(CastHttpRequest("POST", "/signin/start", auth(token), "{}"), pairing, keyStore)
+        assertEquals(fromNetwork, again.body.getString("tvPublicKey"))
+    }
+
+    @Test
+    fun aFakeTvsKeyDoesNotMatchTheFingerprintOnTheRealTvsScreen() {
+        val real = TvSignInCrypto.publicKeyFingerprint(TvSignInCrypto.encodePublicKey(TvSignInCrypto.generateKeyPair().public))!!
+        val attacker = TvSignInCrypto.encodePublicKey(TvSignInCrypto.generateKeyPair().public)
+        assertEquals(false, TvSignInCrypto.fingerprintMatches(real, TvSignInCrypto.publicKeyFingerprint(attacker)))
+        assertEquals(false, TvSignInCrypto.fingerprintMatches(real, null))
+        assertEquals(false, TvSignInCrypto.fingerprintMatches(real, TvSignInCrypto.publicKeyFingerprint("not base64!!")))
+        assertEquals(true, TvSignInCrypto.fingerprintMatches(real, real))
+    }
+
+    @Test
+    fun newCode_makesANewKey_andTheOldQrStopsWorking() {
+        val now = 5_300_000L
+        val pairing = CastPairingManager(clock = { now })
+        val keyStore = TvSignInKeyStore(clock = { now })
+        val fp1 = keyStore.openWindow()
+        val token = pairPhone(pairing)
+        val oldKey = TvSignInRouter.handleStart(CastHttpRequest("POST", "/signin/start", auth(token), "{}"), pairing, keyStore).body.getString("tvPublicKey")
+
+        val fp2 = keyStore.openWindow() // "New code" pressed on the TV
+        assertTrue(fp1 != fp2)
+        val newKey = TvSignInRouter.handleStart(CastHttpRequest("POST", "/signin/start", auth(token), "{}"), pairing, keyStore).body.getString("tvPublicKey")
+        assertTrue(oldKey != newKey)
+
+        // A phone that still holds the old key can't get a session in.
+        val toOld = TvSignInCrypto.encryptForTv(oldKey, sampleSessionJson())
+        var imported = false
+        val push = TvSignInRouter.handlePush(
+            CastHttpRequest("POST", "/signin/push", auth(token), toOld.toJson().toString()), pairing, keyStore,
+        ) { imported = true; Result.success("x") }
+        assertEquals(400, push.statusCode)
+        assertEquals(false, imported)
+    }
+
+    @Test
+    fun startAfterTheKeyExpired_isGone_notForbidden() {
+        var now = 5_400_000L
+        val pairing = CastPairingManager(clock = { now })
+        val keyStore = TvSignInKeyStore(clock = { now })
+        keyStore.openWindow()
+        val token = pairPhone(pairing)
+        now += TvSignInKeyStore.KEY_TTL_MS + 1_000L
+        val start = TvSignInRouter.handleStart(CastHttpRequest("POST", "/signin/start", auth(token), "{}"), pairing, keyStore)
+        assertEquals(410, start.statusCode)
+        assertEquals("expired", start.body.getString("error"))
+    }
+
     @Test
     fun loopbackTcpEndToEnd_pairingSignInAndPlayCommand() {
         val pairing = CastPairingManager()
         val keyStore = TvSignInKeyStore()
+        keyStore.openWindow() // the TV's sign-in screen is open
         val receivedCommands = mutableListOf<CastCommand>()
         var importedSession: String? = null
 

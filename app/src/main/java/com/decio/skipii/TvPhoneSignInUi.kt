@@ -1,9 +1,7 @@
 package com.decio.skipii
 
-import android.graphics.Bitmap
-import android.graphics.Color as AndroidColor
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,12 +33,14 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -56,15 +56,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -79,10 +81,9 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
-import kotlinx.coroutines.Dispatchers
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * Full-screen Android TV dialog for "Sign in with your phone":
@@ -99,11 +100,14 @@ fun TvPhoneSignInDialog(
     port: Int,
     challenge: PairingChallenge?,
     awaitingSession: Boolean,
+    keyFingerprint: String?,
+    tvName: String,
     onNewCode: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val cancelFocus = remember { FocusRequester() }
+    val newCodeFocus = remember { FocusRequester() }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     LaunchedEffect(challenge?.code, challenge?.expiresAtMs) {
@@ -113,11 +117,17 @@ fun TvPhoneSignInDialog(
             delay(500L)
         }
     }
+    // "New code" is the safe default: one stray OK press shouldn't close the whole dialog.
     LaunchedEffect(Unit) {
-        cancelFocus.focusWhenReady()
+        newCodeFocus.focusWhenReady()
+    }
+    // While a phone is sending the session "New code" disappears; keep focus on something that exists.
+    LaunchedEffect(awaitingSession) {
+        if (awaitingSession) cancelFocus.focusWhenReady()
     }
     BackHandler(onBack = onCancel)
 
+    val qrDescription = stringResource(R.string.tv_signin_dialog_qr_desc)
     val remainingSec = challenge?.let { ((it.expiresAtMs - nowMs).coerceAtLeast(0L) / 1000L) } ?: 0L
     val expired = challenge != null && remainingSec <= 0L && !awaitingSession
     val countdownText = remember(remainingSec) {
@@ -126,18 +136,19 @@ fun TvPhoneSignInDialog(
         "%d:%02d".format(m, s)
     }
 
-    val qrPayloadJson = remember(tvId, lanIp, port, challenge?.code, expired, awaitingSession) {
+    val qrPayloadJson = remember(tvId, tvName, lanIp, port, challenge?.code, expired, awaitingSession, keyFingerprint) {
         val code = challenge?.code
-        if (!awaitingSession && !expired && !lanIp.isNullOrBlank() && port in 1..65535 && tvId.isNotBlank() && code != null) {
-            TvSignInQrPayload(v = 1, host = lanIp, port = port, tvId = tvId, code = code).toJsonString()
-        } else {
-            null
-        }
-    }
-    var qrBitmap by remember(qrPayloadJson) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(qrPayloadJson) {
-        qrBitmap = if (qrPayloadJson != null) {
-            withContext(Dispatchers.Default) { generateQrBitmap(qrPayloadJson, sizePx = 320) }
+        if (!awaitingSession && !expired && !lanIp.isNullOrBlank() && port in 1..65535 && tvId.isNotBlank() &&
+            code != null && !keyFingerprint.isNullOrBlank()
+        ) {
+            TvSignInQrPayload(
+                host = lanIp,
+                port = port,
+                tvId = tvId,
+                code = code,
+                keyFingerprint = keyFingerprint,
+                tvName = tvName.take(TvSignInQrPayload.MAX_NAME_CHARS),
+            ).toJsonString()
         } else {
             null
         }
@@ -153,7 +164,7 @@ fun TvPhoneSignInDialog(
     ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 680.dp)
+                .widthIn(max = 800.dp)
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(24.dp))
                 .background(CinematicColors.SurfaceSecondary)
@@ -209,47 +220,79 @@ fun TvPhoneSignInDialog(
                 }
             } else {
                 val digits = challenge?.code?.padEnd(4, '-') ?: "----"
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    digits.take(4).forEach { ch ->
-                        Box(
-                            modifier = Modifier
-                                .size(width = 76.dp, height = 88.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(CinematicColors.CardElevated),
-                            contentAlignment = Alignment.Center,
-                        ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(36.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                            digits.take(4).forEach { ch ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 76.dp, height = 88.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(CinematicColors.CardElevated),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = ch.toString(),
+                                        color = if (expired) CinematicColors.TextMuted else CinematicColors.TextPrimary,
+                                        fontFamily = RoundedHeavy,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 44.sp,
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = if (expired) {
+                                stringResource(R.string.tv_signin_dialog_expired)
+                            } else {
+                                stringResource(R.string.tv_signin_dialog_countdown, countdownText)
+                            },
+                            color = if (expired) CinematicColors.AccentRed else CinematicColors.TextSecondary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (qrPayloadJson != null) {
+                            Spacer(Modifier.height(10.dp))
                             Text(
-                                text = ch.toString(),
-                                color = if (expired) CinematicColors.TextMuted else CinematicColors.TextPrimary,
-                                fontFamily = RoundedHeavy,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 44.sp,
+                                text = stringResource(R.string.tv_signin_dialog_qr_caption),
+                                color = CinematicColors.TextSecondary,
+                                fontSize = 15.sp,
+                                lineHeight = 20.sp,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.widthIn(max = 352.dp),
                             )
                         }
                     }
+                    if (qrPayloadJson != null) {
+                        // Big enough to scan from the couch, drawn as squares (sharp at any size); the white border is its quiet zone.
+                        Box(
+                            modifier = Modifier
+                                .size(240.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.White)
+                                .padding(16.dp)
+                                .semantics { contentDescription = qrDescription },
+                        ) {
+                            QrCode(qrPayloadJson, Modifier.fillMaxSize().testTag("tv_signin_qr"))
+                        }
+                    }
                 }
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    text = if (expired) {
-                        stringResource(R.string.tv_signin_dialog_expired)
-                    } else {
-                        stringResource(R.string.tv_signin_dialog_countdown, countdownText)
-                    },
-                    color = if (expired) CinematicColors.AccentRed else CinematicColors.TextSecondary,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
             }
 
             Spacer(Modifier.height(20.dp))
 
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                if (expired) {
+                if (!awaitingSession) {
                     CinematicPrimaryButton(
                         text = stringResource(R.string.tv_cast_dialog_new_code),
                         icon = Icons.Rounded.Refresh,
                         accent = true,
                         onClick = onNewCode,
+                        focusRequester = newCodeFocus,
                         modifier = Modifier.testTag("tv_signin_new_code_button"),
                     )
                 }
@@ -263,58 +306,34 @@ fun TvPhoneSignInDialog(
                 )
             }
 
-            if (qrBitmap != null) {
-                Spacer(Modifier.height(20.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(120.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color.White)
-                            .padding(8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Image(
-                            bitmap = qrBitmap!!,
-                            contentDescription = stringResource(R.string.tv_signin_dialog_qr_desc),
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-                    Text(
-                        text = stringResource(R.string.tv_signin_dialog_qr_caption),
-                        color = CinematicColors.TextSecondary,
-                        fontSize = 15.sp,
-                        lineHeight = 20.sp,
-                        modifier = Modifier.widthIn(max = 220.dp),
-                    )
-                }
-            }
         }
     }
 }
 
-private fun generateQrBitmap(content: String, sizePx: Int): ImageBitmap? = runCatching {
-    val hints = mapOf(
-        EncodeHintType.MARGIN to 1,
-        EncodeHintType.CHARACTER_SET to "UTF-8",
-    )
-    val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
-    val width = matrix.width
-    val height = matrix.height
-    val pixels = IntArray(width * height)
-    for (y in 0 until height) {
-        val rowOffset = y * width
-        for (x in 0 until width) {
-            pixels[rowOffset + x] = if (matrix.get(x, y)) AndroidColor.BLACK else AndroidColor.WHITE
+@Composable
+private fun QrCode(content: String, modifier: Modifier = Modifier) {
+    // Level L keeps the pattern coarse (fewer, bigger squares), which scans best off a TV screen at a distance.
+    val matrix = remember(content) {
+        runCatching {
+            QRCodeWriter().encode(
+                content, BarcodeFormat.QR_CODE, 1, 1,
+                mapOf(
+                    EncodeHintType.MARGIN to 0,
+                    EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.L,
+                    EncodeHintType.CHARACTER_SET to "UTF-8",
+                ),
+            )
+        }.getOrNull()
+    }
+    if (matrix == null) return
+    Canvas(modifier) {
+        val n = matrix.width
+        val cell = size.minDimension / n
+        for (y in 0 until n) for (x in 0 until n) {
+            if (matrix.get(x, y)) drawRect(Color.Black, Offset(x * cell, y * cell), Size(cell + 0.6f, cell + 0.6f))
         }
     }
-    Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
-        setPixels(pixels, 0, width, 0, 0, width, height)
-    }.asImageBitmap()
-}.getOrNull()
+}
 
 /**
  * Phone-side "Sign in a TV" bottom sheet (launched from Settings or the account sheet).
@@ -340,6 +359,8 @@ fun PhoneSignInTvSheet(
     var statusText by remember { mutableStateOf<String?>(null) }
     var localError by remember { mutableStateOf<String?>(null) }
     var transferring by remember { mutableStateOf(false) }
+    // A scanned TV code waits here until the person confirms; nothing is sent before that.
+    var pendingQr by remember { mutableStateOf<TvSignInQrPayload?>(null) }
 
     DisposableEffect(signedIn) {
         if (signedIn) {
@@ -351,7 +372,7 @@ fun PhoneSignInTvSheet(
         }
     }
 
-    fun submitCodeForTv(tv: DiscoveredTv, code: String) {
+    fun submitCodeForTv(tv: DiscoveredTv, code: String, expectedKeyFingerprint: String? = null) {
         if (transferring) return
         val sessionJson = Account.exportSession()
         if (sessionJson == null) {
@@ -364,7 +385,7 @@ fun PhoneSignInTvSheet(
         localError = null
         statusText = str(R.string.phone_signin_tv_sending, tv.name)
         scope.launch {
-            val result = TvCastClient.confirmPairingAndPushSignIn(tv, code, sessionJson)
+            val result = TvCastClient.confirmPairingAndPushSignIn(tv, code, sessionJson, expectedKeyFingerprint)
             transferring = false
             statusText = null
             when (result) {
@@ -398,17 +419,8 @@ fun PhoneSignInTvSheet(
                         onMessage(msg)
                         return@addOnSuccessListener
                     }
-                    val existing = TvCastClient.discoveredTvs.firstOrNull { it.id == parsed.tvId }
-                    val tv = DiscoveredTv(
-                        id = parsed.tvId,
-                        name = existing?.name ?: "Skipii TV",
-                        host = parsed.host,
-                        port = parsed.port,
-                        serviceName = existing?.serviceName ?: "qr-${parsed.tvId}",
-                    )
-                    selectedTv = tv
-                    codeInput = parsed.code
-                    submitCodeForTv(tv, parsed.code)
+                    // Don't send anything yet: show which TV this is and let the person confirm.
+                    pendingQr = parsed
                 }
                 .addOnFailureListener {
                     val msg = str(R.string.phone_signin_tv_qr_unavailable)
@@ -420,6 +432,35 @@ fun PhoneSignInTvSheet(
             localError = msg
             onMessage(msg)
         }
+    }
+
+    pendingQr?.let { qr ->
+        val existing = TvCastClient.discoveredTvs.firstOrNull { it.id == qr.tvId }
+        val shownName = existing?.name ?: qr.tvName.ifBlank { "Skipii TV" }
+        AlertDialog(
+            onDismissRequest = { pendingQr = null },
+            title = { Text(stringResource(R.string.phone_signin_tv_confirm_title)) },
+            text = { Text(stringResource(R.string.phone_signin_tv_confirm_body, shownName, qr.host)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingQr = null
+                    val tv = DiscoveredTv(
+                        id = qr.tvId,
+                        name = shownName,
+                        host = qr.host,
+                        port = qr.port,
+                        serviceName = existing?.serviceName ?: "qr-${qr.tvId}",
+                    )
+                    selectedTv = tv
+                    codeInput = qr.code
+                    // The fingerprint from the TV's screen is checked against the key the TV later hands over.
+                    submitCodeForTv(tv, qr.code, qr.keyFingerprint)
+                }) { Text(stringResource(R.string.phone_signin_tv_confirm_yes)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingQr = null }) { Text(stringResource(R.string.tv_signin_dialog_cancel)) }
+            },
+        )
     }
 
     ModalBottomSheet(
