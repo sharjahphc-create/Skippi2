@@ -1,0 +1,90 @@
+name: Sync upstream (Skipii)
+
+on:
+  schedule:
+    # Daily at 03:17 UTC
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fetch original repository and merge
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git remote add upstream https://github.com/deciocrytek/Skipii.git
+          git fetch upstream main
+          git fetch origin main
+
+          git checkout -B automation/upstream-sync origin/main
+
+          if ! git merge --no-edit upstream/main; then
+            echo "::error::Upstream changes conflict with this fork. No changes were pushed to main."
+            git diff --name-only --diff-filter=U || true
+            git merge --abort || true
+            exit 1
+          fi
+
+          if git diff --quiet origin/main...HEAD; then
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+            echo "Fork is already up to date."
+          else
+            echo "has_updates=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push synchronization branch
+        if: steps.sync.outputs.has_updates == 'true'
+        run: |
+          git push --force origin HEAD:refs/heads/automation/upstream-sync
+
+      - name: Create or update pull request
+        if: steps.sync.outputs.has_updates == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          PR_NUMBER=$(gh pr list \
+            --base main \
+            --head automation/upstream-sync \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+
+          BODY='Automated synchronization from deciocrytek/Skipii (main).
+
+          Review the changes and run the Android build/tests before merging.
+          This PR does not modify main automatically. If upstream changes conflict
+          with custom changes, the workflow stops and requires manual resolution.'
+
+          if [ -n "$PR_NUMBER" ]; then
+            gh pr edit "$PR_NUMBER" \
+              --title "Sync upstream: deciocrytek/Skipii" \
+              --body "$BODY"
+          else
+            gh pr create \
+              --base main \
+              --head automation/upstream-sync \
+              --title "Sync upstream: deciocrytek/Skipii" \
+              --body "$BODY"
+          fi
