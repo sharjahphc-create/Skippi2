@@ -310,6 +310,7 @@ fun TvPhoneSignInDialog(
     }
 }
 
+@Composable
 private fun QrCode(content: String, modifier: Modifier = Modifier) {
     // Level L keeps the pattern coarse (fewer, bigger squares), which scans best off a TV screen at a distance.
     val matrix = remember(content) {
