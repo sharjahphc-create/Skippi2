@@ -7,6 +7,7 @@ import java.net.InetAddress
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
+import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.PublicKey
 import java.security.SecureRandom
@@ -72,6 +73,20 @@ object TvSignInCrypto {
             ?: throw IllegalArgumentException("Invalid Base64 public key")
         return KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(bytes))
     }
+
+    /**
+     * A short, URL-safe fingerprint (first 12 bytes of SHA-256, 16 characters) of a Base64 X.509 public key.
+     * The TV puts it in the QR code, so the phone can check that the key it later fetches over the network
+     * is the one the TV is showing, which defeats a fake TV or a man-in-the-middle on the Wi-Fi.
+     */
+    fun publicKeyFingerprint(publicKeyBase64: String): String? {
+        val bytes = publicKeyBase64.decodeBase64()?.toByteArray() ?: return null
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest.copyOf(12))
+    }
+
+    fun fingerprintMatches(expected: String, actual: String?): Boolean =
+        actual != null && MessageDigest.isEqual(expected.toByteArray(Charsets.US_ASCII), actual.toByteArray(Charsets.US_ASCII))
 
     /** Phone side: generates an ephemeral P-256 keypair, derives AES-256-GCM via ECDH+HKDF, encrypts [plaintext]. */
     fun encryptForTv(tvPublicKeyBase64: String, plaintext: String): EncryptedSignInPayload {
@@ -150,15 +165,21 @@ sealed interface SignInDecryptResult {
     data object Expired : SignInDecryptResult
     data object AlreadyUsed : SignInDecryptResult
     data object WrongClient : SignInDecryptResult
+
+    /** The TV's "Sign in with your phone" screen isn't open, so nobody asked for a sign-in. */
+    data object NotOpen : SignInDecryptResult
     data class RateLimited(val retryAfterMs: Long) : SignInDecryptResult
     data object DecryptFailed : SignInDecryptResult
 }
 
 /**
  * In-memory ephemeral P-256 key store for TV phone sign-in:
+ * - Only works while the TV user has the sign-in screen open ([openWindow] .. [closeWindow]); a phone that was
+ *   merely paired for remote control can't sign the TV into an account on its own.
+ * - The key pair is made when the screen opens, so its fingerprint can be shown in the QR code.
  * - Single-use: key pair is immediately cleared upon any decryption attempt.
  * - 2-minute expiry ([KEY_TTL_MS]).
- * - Bound to the paired `clientId` that initiated `/signin/start`.
+ * - Bound to the paired `clientId` that called `/signin/start`.
  * - Rate-limited on `/signin/push` ([MAX_PUSH_ATTEMPTS_PER_WINDOW] per [RATE_WINDOW_MS]).
  */
 class TvSignInKeyStore(
@@ -172,29 +193,51 @@ class TvSignInKeyStore(
 
     private class EphemeralSession(
         var keyPair: KeyPair?,
-        val clientId: String,
+        var clientId: String?,
         val expiresAtMs: Long,
         var consumed: Boolean = false,
     )
 
     private val lock = Any()
+    private var windowOpen = false
     private var activeSession: EphemeralSession? = null
     private val pushTimestamps = ArrayDeque<Long>()
 
-    /** Creates a fresh ephemeral P-256 key pair in memory, invalidating any prior key pair. */
-    fun startSession(clientId: String): SignInStartSession = synchronized(lock) {
+    val isWindowOpen: Boolean get() = synchronized(lock) { windowOpen }
+
+    /**
+     * The TV user opened "Sign in with your phone" (or asked for a new code): makes a fresh key pair, drops any
+     * earlier one, and returns the key's fingerprint for the QR code.
+     */
+    fun openWindow(): String = synchronized(lock) {
         activeSession?.keyPair = null
         val kp = TvSignInCrypto.generateKeyPair()
+        windowOpen = true
+        activeSession = EphemeralSession(keyPair = kp, clientId = null, expiresAtMs = clock() + KEY_TTL_MS)
+        TvSignInCrypto.publicKeyFingerprint(TvSignInCrypto.encodePublicKey(kp.public)).orEmpty()
+    }
+
+    /** The sign-in screen closed (cancelled, finished, or the listener stopped): nothing is accepted any more. */
+    fun closeWindow() = synchronized(lock) {
+        windowOpen = false
+        activeSession?.keyPair = null
+        activeSession = null
+    }
+
+    /**
+     * Hands a paired phone the TV's public key for the screen that is open now and binds the sign-in to that phone.
+     * Null when the screen isn't open, or its key already expired or was used.
+     */
+    fun startSession(clientId: String): SignInStartSession? = synchronized(lock) {
+        if (!windowOpen) return@synchronized null
+        val session = activeSession ?: return@synchronized null
+        val kp = session.keyPair ?: return@synchronized null
         val now = clock()
-        activeSession = EphemeralSession(
-            keyPair = kp,
-            clientId = clientId,
-            expiresAtMs = now + KEY_TTL_MS,
-            consumed = false,
-        )
+        if (session.consumed || now >= session.expiresAtMs) return@synchronized null
+        session.clientId = clientId
         SignInStartSession(
             tvPublicKey = TvSignInCrypto.encodePublicKey(kp.public),
-            expiresInMs = KEY_TTL_MS,
+            expiresInMs = (session.expiresAtMs - now).coerceAtLeast(1L),
         )
     }
 
@@ -204,6 +247,7 @@ class TvSignInKeyStore(
      */
     fun consumeAndDecrypt(clientId: String, payload: EncryptedSignInPayload): SignInDecryptResult {
         val privateKey: PrivateKey = synchronized(lock) {
+            if (!windowOpen) return SignInDecryptResult.NotOpen
             val now = clock()
             while (pushTimestamps.isNotEmpty() && now - pushTimestamps.first() >= RATE_WINDOW_MS) {
                 pushTimestamps.removeFirst()
@@ -221,7 +265,8 @@ class TvSignInKeyStore(
                 session.consumed = true
                 return SignInDecryptResult.Expired
             }
-            if (session.clientId != clientId) return SignInDecryptResult.WrongClient
+            val boundClient = session.clientId ?: return SignInDecryptResult.NoSession // /signin/start not called yet
+            if (boundClient != clientId) return SignInDecryptResult.WrongClient
 
             val key = session.keyPair?.private ?: run {
                 session.consumed = true
@@ -241,11 +286,8 @@ class TvSignInKeyStore(
         }
     }
 
-    /** Destroys any active ephemeral key pair (called on dialog cancel or TvCastHost.stop). */
-    fun destroy() = synchronized(lock) {
-        activeSession?.keyPair = null
-        activeSession = null
-    }
+    /** Same as [closeWindow]; kept so older call sites keep their meaning. */
+    fun destroy() = closeWindow()
 }
 
 data class TvSignInHttpResponse(
@@ -267,6 +309,11 @@ object TvSignInRouter {
         val sender = pairing.verifyBearer(request.bearerToken())
             ?: return TvSignInHttpResponse(401, "Unauthorized", JSONObject().put("error", "unauthorized"))
         val session = keyStore.startSession(sender.clientId)
+            ?: return if (!keyStore.isWindowOpen) {
+                TvSignInHttpResponse(403, "Forbidden", JSONObject().put("error", "signin_not_open"))
+            } else {
+                TvSignInHttpResponse(410, "Gone", JSONObject().put("error", "expired"))
+            }
         return TvSignInHttpResponse(
             200,
             "OK",
@@ -309,6 +356,11 @@ object TvSignInRouter {
                 "Gone",
                 JSONObject().put("error", "no_session"),
             )
+            SignInDecryptResult.NotOpen -> TvSignInHttpResponse(
+                403,
+                "Forbidden",
+                JSONObject().put("error", "signin_not_open"),
+            )
             SignInDecryptResult.WrongClient -> TvSignInHttpResponse(
                 403,
                 "Forbidden",
@@ -340,15 +392,20 @@ object TvSignInRouter {
 }
 
 /**
- * Backup QR payload rendered on the TV sign-in dialog:
- * `{"v":1,"host":"192.168.1.42","port":48231,"tvId":"...","code":"1234"}`
+ * QR payload shown on the TV sign-in dialog (v2):
+ * `{"v":2,"host":"192.168.1.42","port":48231,"tvId":"...","code":"1234","kf":"<16-char key fingerprint>","n":"Living Room"}`
+ *
+ * `kf` is the fingerprint of the TV's one-time public key. The phone refuses to send anything if the key it
+ * gets from the TV doesn't match, so a fake TV or a man-in-the-middle can't pick up the session.
  */
 data class TvSignInQrPayload(
-    val v: Int = 1,
+    val v: Int = VERSION,
     val host: String,
     val port: Int,
     val tvId: String,
     val code: String,
+    val keyFingerprint: String,
+    val tvName: String = "",
 ) {
     fun toJsonString(): String = JSONObject()
         .put("v", v)
@@ -356,27 +413,44 @@ data class TvSignInQrPayload(
         .put("port", port)
         .put("tvId", tvId)
         .put("code", code)
+        .put("kf", keyFingerprint)
+        .apply { if (tvName.isNotBlank()) put("n", tvName) }
         .toString()
 
     companion object {
+        const val VERSION = 2
+        const val MAX_NAME_CHARS = 24
         private val IPV4_LITERAL = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
         private val IPV6_LITERAL = Regex("^[0-9a-fA-F:]+$")
+        private val FINGERPRINT = Regex("^[A-Za-z0-9_-]{16}$")
 
         fun parse(raw: String?): TvSignInQrPayload? {
-            if (raw.isNullOrBlank()) return null
+            if (raw.isNullOrBlank() || raw.length > 600) return null
             val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-            if (obj.optInt("v", -1) != 1) return null
+            if (obj.optInt("v", -1) != VERSION) return null
             val host = obj.optString("host", "").trim()
             val port = obj.optInt("port", -1)
             val tvId = obj.optString("tvId", "").trim()
             val code = obj.optString("code", "").trim()
-            if (host.isEmpty() || port !in 1..65535 || tvId.isEmpty()) return null
+            val fingerprint = obj.optString("kf", "").trim()
+            if (host.isEmpty() || port !in 1024..65535 || tvId.isEmpty()) return null
             if (code.length != 4 || !code.all { it.isDigit() }) return null
+            if (!FINGERPRINT.matches(fingerprint)) return null
             // Reject hostnames so scanning an untrusted QR never performs DNS resolution or leaves the LAN.
             if (!isNumericIpLiteral(host)) return null
             val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return null
+            // A QR can never aim the session at this phone itself (loopback) or at an unassigned/link-local address.
+            if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isLinkLocalAddress || addr.isMulticastAddress) return null
             if (!CastLanGuard.isLanAddress(addr)) return null
-            return TvSignInQrPayload(v = 1, host = host, port = port, tvId = tvId, code = code)
+            val name = CastProtocol.sanitizeName(obj.optString("n", ""), "").take(MAX_NAME_CHARS)
+            return TvSignInQrPayload(
+                host = host,
+                port = port,
+                tvId = tvId,
+                code = code,
+                keyFingerprint = fingerprint,
+                tvName = name,
+            )
         }
 
         private fun isNumericIpLiteral(host: String): Boolean =

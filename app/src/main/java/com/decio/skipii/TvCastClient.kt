@@ -407,6 +407,7 @@ object TvCastClient {
         tv: DiscoveredTv,
         code: String,
         sessionJson: String,
+        expectedKeyFingerprint: String? = null,
     ): SignInPushResult {
         if (!hasLanConnection()) {
             hasLan = false
@@ -419,14 +420,18 @@ object TvCastClient {
             return SignInPushResult.Error(errorMessage ?: str(R.string.cast_pair_wrong_code))
         }
         val targetTv = connectedTv ?: tv
-        return pushSignInToTv(targetTv, sessionJson)
+        return pushSignInToTv(targetTv, sessionJson, expectedKeyFingerprint)
     }
 
     /**
      * Calls `POST /signin/start` on a paired [tv], encrypts [sessionJson] with the TV's ephemeral
      * P-256 public key via ECDH + HKDF-SHA256 + AES-256-GCM, and sends it to `POST /signin/push`.
      */
-    suspend fun pushSignInToTv(tv: DiscoveredTv, sessionJson: String): SignInPushResult {
+    suspend fun pushSignInToTv(
+        tv: DiscoveredTv,
+        sessionJson: String,
+        expectedKeyFingerprint: String? = null,
+    ): SignInPushResult {
         val token = savedTokens[tv.id]
         if (token == null) {
             val msg = str(R.string.cast_unauthorized, tv.name)
@@ -441,10 +446,11 @@ object TvCastClient {
                 is ApiResult.Ok -> startRes.json.optString("tvPublicKey", "").trim()
                 is ApiResult.HttpError -> {
                     if (startRes.code == 401) handleUnauthorized(tv)
-                    val msg = if (startRes.code == 401) {
-                        str(R.string.cast_unauthorized, tv.name)
-                    } else {
-                        str(R.string.tv_signin_push_failed)
+                    val msg = when (startRes.code) {
+                        401 -> str(R.string.cast_unauthorized, tv.name)
+                        403 -> str(R.string.tv_signin_not_open, tv.name)
+                        410 -> str(R.string.cast_pair_expired)
+                        else -> str(R.string.tv_signin_push_failed)
                     }
                     errorMessage = msg
                     return SignInPushResult.Error(msg)
@@ -457,6 +463,16 @@ object TvCastClient {
             }
             if (tvPublicKey.isEmpty()) {
                 val msg = str(R.string.tv_signin_push_failed)
+                errorMessage = msg
+                return SignInPushResult.Error(msg)
+            }
+
+            // The QR code carries the fingerprint of the TV's key. A key that doesn't match means this isn't the TV
+            // whose screen was scanned (a fake TV, or someone in the middle), so nothing is sent.
+            if (expectedKeyFingerprint != null &&
+                !TvSignInCrypto.fingerprintMatches(expectedKeyFingerprint, TvSignInCrypto.publicKeyFingerprint(tvPublicKey))
+            ) {
+                val msg = str(R.string.tv_signin_key_mismatch)
                 errorMessage = msg
                 return SignInPushResult.Error(msg)
             }
@@ -481,6 +497,11 @@ object TvCastClient {
                         401 -> {
                             handleUnauthorized(tv)
                             str(R.string.cast_unauthorized, tv.name)
+                        }
+                        403 -> if (pushRes.body?.optString("error") == "signin_not_open") {
+                            str(R.string.tv_signin_not_open, tv.name)
+                        } else {
+                            str(R.string.tv_signin_push_failed)
                         }
                         410 -> str(R.string.cast_pair_expired)
                         429 -> str(R.string.cast_pair_locked)
@@ -579,11 +600,15 @@ object TvCastClient {
         val bodyBytes = payload?.toString()?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
         val timeoutMs = (readTimeoutMs?.toInt() ?: DEFAULT_READ_TIMEOUT_MS).coerceIn(2_000, 15_000)
         val lanNet = findLanNetwork()
+        // True once a connection was made and the request is about to be written. After that point the TV may
+        // already have acted on it, so it must never be sent a second time.
+        var requestMayHaveReachedTv = false
 
         fun attempt(socket: Socket): ApiResult {
             socket.use { s ->
                 s.soTimeout = timeoutMs
                 s.connect(InetSocketAddress(addr, tv.port), DEFAULT_CONNECT_TIMEOUT_MS)
+                requestMayHaveReachedTv = true
                 val out = BufferedOutputStream(s.getOutputStream(), 8192)
                 CastHttpCodec.writeRequest(
                     output = out,
@@ -609,7 +634,13 @@ object TvCastClient {
                 try {
                     return@withContext attempt(lanNet.socketFactory.createSocket())
                 } catch (e: IOException) {
-                    // Some OEMs/VPN configs reject bound socketFactory; retry once with default socket.
+                    if (requestMayHaveReachedTv) {
+                        // Connected, then the reply was lost or timed out. Resending could repeat a seek or volume
+                        // change, or make a finished sign-in report "expired" because its key was already used.
+                        AppLog.w(TAG, "LAN $method $path lost its reply (${e.javaClass.simpleName}), not resending")
+                        return@withContext ApiResult.NetworkError
+                    }
+                    // Couldn't connect through the bound network (some OEMs/VPN configs reject it): try the default route once.
                     AppLog.w(TAG, "LAN bound socket $method $path failed (${e.javaClass.simpleName}), retrying default")
                 }
             }

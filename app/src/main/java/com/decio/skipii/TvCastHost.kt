@@ -85,6 +85,10 @@ object TvCastHost {
     var signInAwaitingSession: Boolean by mutableStateOf(false)
         private set
 
+    /** Fingerprint of the one-time key behind the sign-in QR code; null while no sign-in screen is open. */
+    var signInKeyFingerprint: String? by mutableStateOf(null)
+        private set
+
     /** Monotonically numbered sign-in completion event consumed by TvCinematicShell to refresh feeds & player. */
     data class SignInSuccessEvent(val seq: Long, val accountName: String)
 
@@ -178,6 +182,7 @@ object TvCastHost {
                 isListening = false
                 listeningPort = 0
                 lanHostIp = null
+                signInKeyFingerprint = null
                 activeChallenge = null
                 pairingDialogOpen = false
                 signInDialogOpen = false
@@ -208,7 +213,7 @@ object TvCastHost {
     /** Opens the full-screen TV "Sign in with your phone" dialog with a fresh 4-digit code and backup QR info. */
     fun openPhoneSignInDialog(context: Context? = appContext) {
         if (context != null && !isListening) start(context)
-        signInKeys.destroy()
+        val keyFingerprint = signInKeys.openWindow()
         val challenge = pairing.startChallenge(requesterName = null, forceNew = true)
         val lanIp = resolveLanIpv4()
         val port = serverSocket?.localPort ?: listeningPort
@@ -218,14 +223,16 @@ object TvCastHost {
             activeChallenge = challenge
             pairingDialogOpen = false
             signInAwaitingSession = false
+            signInKeyFingerprint = keyFingerprint
             signInDialogOpen = true
         }
     }
 
     fun closePhoneSignInDialog() {
         pairing.cancelChallenge()
-        signInKeys.destroy()
+        signInKeys.closeWindow() // from here on /signin/start and /signin/push answer 403
         mainHandler.post {
+            signInKeyFingerprint = null
             activeChallenge = null
             signInDialogOpen = false
             signInAwaitingSession = false
@@ -239,9 +246,11 @@ object TvCastHost {
     fun refreshPairingCode() {
         val challenge = pairing.startChallenge(requesterName = activeChallenge?.requesterName, forceNew = true)
         val lanIp = resolveLanIpv4()
+        val keyFingerprint = if (signInDialogOpen) signInKeys.openWindow() else null
         mainHandler.post {
             if (lanIp != null) lanHostIp = lanIp
             activeChallenge = challenge
+            if (keyFingerprint != null) signInKeyFingerprint = keyFingerprint
             signInAwaitingSession = false
         }
     }
@@ -467,8 +476,9 @@ object TvCastHost {
                     if (resp.statusCode == 200) {
                         val accountName = resp.body.optString("name", "").ifBlank { str(R.string.app_account_fallback_name) }
                         pairing.cancelChallenge()
-                        signInKeys.destroy()
+                        signInKeys.closeWindow()
                         mainHandler.post {
+                            signInKeyFingerprint = null
                             activeChallenge = null
                             signInDialogOpen = false
                             signInAwaitingSession = false
@@ -477,8 +487,10 @@ object TvCastHost {
                         }
                     } else if (signInDialogOpen) {
                         val fresh = pairing.startChallenge(requesterName = null, forceNew = true)
+                        val freshFingerprint = signInKeys.openWindow() // the used key is gone; the QR needs a new one
                         mainHandler.post {
                             activeChallenge = fresh
+                            signInKeyFingerprint = freshFingerprint
                             signInAwaitingSession = false
                         }
                     }
